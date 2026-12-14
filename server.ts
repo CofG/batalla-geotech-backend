@@ -1,5 +1,4 @@
-import dotenv from 'dotenv';
-dotenv.config();
+import './config/env.ts';
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +8,9 @@ import { authRouter } from './routes/authRoutes.ts';
 import { recruitmentRouter } from './routes/recruitmentRoutes.ts';
 import { usersRouter } from './routes/usersRoutes.ts';
 import { apiLimiter, jsonBodyParser, securityHeaders } from './middlewares/security.ts';
-import { pool } from './db/index.ts';
+import { isAzureHost, pingDb } from './db/index.ts';
+import { runMigrations } from './db/migrate.ts';
+import { seedOnce } from './db/seed.ts';
 import { isEmailConfigured } from './services/emailService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -82,7 +83,7 @@ function logStartupWarnings() {
 
 async function healthHandler(_req: Request, res: Response) {
   try {
-    await pool.query('SELECT 1');
+    await pingDb();
     res.json({ ok: true, status: 'ok', database: 'ok', service: 'batalla-geotech-backend' });
   } catch {
     res.status(503).json({ ok: false, status: 'error', database: 'unreachable', service: 'batalla-geotech-backend' });
@@ -140,8 +141,37 @@ export function createApiApp(): Express {
   return app;
 }
 
+/**
+ * Prepara SQL Server al arrancar: crea las tablas que falten y, la primera vez,
+ * carga los datos de ejemplo. Si la base no responde, la API arranca igual.
+ */
+async function prepareDatabase() {
+  if (!process.env['SQLSERVER_HOST']?.trim()) {
+    console.error('[db] Falta SQLSERVER_HOST: configura SQL Server en el .env (ver .env.example).');
+    return;
+  }
+  // Azure SQL se pausa solo; al despertar tarda hasta un minuto: se reintenta.
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      await runMigrations();
+      await seedOnce();
+      console.log(`[db] SQL Server listo (${isAzureHost() ? 'Azure SQL' : 'servidor propio'}).`);
+      return;
+    } catch (err) {
+      const message = (err as Error).message;
+      if (attempt === 4) {
+        console.error('[db] No se pudo conectar o preparar SQL Server:', message);
+        return;
+      }
+      console.warn(`[db] SQL Server no responde (intento ${attempt}/4): ${message}. Reintentando en 15 s...`);
+      await new Promise((resolve) => setTimeout(resolve, 15000));
+    }
+  }
+}
+
 export async function startApiServer() {
   logStartupWarnings();
+  await prepareDatabase();
   const port = Number(process.env['PORT'] || 3001);
   const app = createApiApp();
 
