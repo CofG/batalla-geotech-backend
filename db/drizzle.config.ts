@@ -7,7 +7,8 @@ import { defineConfig } from 'drizzle-kit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const schemaPath = path.resolve(__dirname, 'schema.ts');
+// drizzle-kit busca el esquema con un glob: en Windows necesita "/" en vez de "\".
+const schemaPath = path.resolve(__dirname, 'schema.ts').replace(/\\/g, '/');
 const databaseUrl = process.env['DATABASE_URL']?.trim();
 const useSsl = process.env['SQL_SSL'] === 'true';
 

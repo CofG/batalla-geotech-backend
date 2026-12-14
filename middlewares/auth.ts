@@ -139,6 +139,18 @@ export async function requireStaff(req: Request, res: Response, next: NextFuncti
   });
 }
 
+/** Solo administradores (rol "admin"). Las cuentas "company" no pueden pasar. */
+export async function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  await requireAuth(req, res, () => {
+    if (req.authUser?.role !== 'admin') {
+      return res.status(403).json({
+        error: 'Solo un administrador puede realizar esta acción.',
+      });
+    }
+    return next();
+  });
+}
+
 export function enforceCsrfForCookies(req: Request, res: Response, next: NextFunction) {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {

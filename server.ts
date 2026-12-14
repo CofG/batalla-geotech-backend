@@ -4,11 +4,16 @@ dotenv.config();
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import compression from 'compression';
 import { authRouter } from './routes/authRoutes.ts';
 import { recruitmentRouter } from './routes/recruitmentRoutes.ts';
 import { usersRouter } from './routes/usersRoutes.ts';
+import { apiLimiter, jsonBodyParser, securityHeaders } from './middlewares/security.ts';
+import { pool } from './db/index.ts';
+import { isEmailConfigured } from './services/emailService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
+const IS_PRODUCTION = process.env['NODE_ENV'] === 'production';
 
 function parseAllowedOrigins(): string[] {
   const raw = process.env['FRONTEND_URL']?.trim() || '';
@@ -54,6 +59,36 @@ function createCorsMiddleware() {
   };
 }
 
+function logStartupWarnings() {
+  if (!process.env['SESSION_SECRET']?.trim()) {
+    console.warn(
+      '[seguridad] SESSION_SECRET no está definido: se usa uno temporal. Todas las sesiones se cerrarán al reiniciar el servidor. Defínelo en el .env.'
+    );
+  } else if (process.env['SESSION_SECRET'].trim().length < 32) {
+    console.warn('[seguridad] SESSION_SECRET es muy corto. Usa al menos 32 caracteres aleatorios.');
+  }
+  if (!isEmailConfigured()) {
+    console.warn(
+      '[correo] SMTP_HOST no está configurado: no se enviarán correos (recuperación de contraseña, notificaciones).'
+    );
+  }
+  if (!parseAllowedOrigins().length) {
+    console.warn('[cors] FRONTEND_URL no está definido: el frontend no podrá llamar a la API desde otro origen.');
+  }
+  if (IS_PRODUCTION && !process.env['APP_URL']?.startsWith('http')) {
+    console.warn('[config] APP_URL no está definido: los enlaces de los correos pueden ser incorrectos.');
+  }
+}
+
+async function healthHandler(_req: Request, res: Response) {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, status: 'ok', database: 'ok', service: 'batalla-geotech-backend' });
+  } catch {
+    res.status(503).json({ ok: false, status: 'error', database: 'unreachable', service: 'batalla-geotech-backend' });
+  }
+}
+
 /**
  * Builds the pure Express API application (no Vite/frontend coupling)
  * so backend/ can run independently in its own repository.
@@ -61,12 +96,18 @@ function createCorsMiddleware() {
 export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(createCorsMiddleware());
-  app.use(express.json({ limit: '15mb' }));
+  app.disable('x-powered-by');
 
-  app.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'batalla-geotech-backend' });
-  });
+  app.use(createCorsMiddleware());
+  app.use(securityHeaders);
+  app.use(compression());
+
+  // Salud para el hosting / monitoreo (sin límite de solicitudes).
+  app.get('/health', healthHandler);
+  app.get('/api/health', healthHandler);
+
+  app.use('/api', apiLimiter);
+  app.use('/api', jsonBodyParser);
 
   // Layered REST API routes
   app.use('/api', authRouter);
@@ -77,10 +118,30 @@ export function createApiApp(): Express {
     res.status(404).json({ error: 'Endpoint no encontrado.' });
   });
 
+  // Errores no controlados (p. ej. JSON mal formado o cuerpo demasiado grande)
+  app.use(
+    (
+      err: { type?: string; status?: number },
+      _req: Request,
+      res: Response,
+      _next: NextFunction
+    ) => {
+      if (err?.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'El contenido enviado es demasiado grande.' });
+      }
+      if (err?.type === 'entity.parse.failed') {
+        return res.status(400).json({ error: 'El formato de la solicitud no es válido.' });
+      }
+      console.error('[api] Error no controlado:', err);
+      return res.status(err?.status || 500).json({ error: 'Error interno del servidor.' });
+    }
+  );
+
   return app;
 }
 
 export async function startApiServer() {
+  logStartupWarnings();
   const port = Number(process.env['PORT'] || 3001);
   const app = createApiApp();
 

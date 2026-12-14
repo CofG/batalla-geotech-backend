@@ -151,6 +151,33 @@ export const authRepository = {
     return row;
   },
 
+  /** Invalida todas las sesiones activas del usuario (cerrar sesión en todos lados). */
+  async bumpTokenVersion(userId: string): Promise<void> {
+    await db
+      .update(users)
+      .set({ tokenVersion: sql`${users.tokenVersion} + 1`, updatedAt: new Date() })
+      .where(eq(users.id, userId));
+  },
+
+  /** Cambia la contraseña e invalida las sesiones anteriores. Devuelve el usuario actualizado. */
+  async updatePasswordAndBumpVersion(userId: string, passwordHash: string): Promise<UserRow> {
+    const [row] = await db
+      .update(users)
+      .set({
+        passwordHash,
+        tokenVersion: sql`${users.tokenVersion} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId))
+      .returning();
+    return row;
+  },
+
+  /** Elimina al usuario; perfil, postulaciones y documentos se borran en cascada. */
+  async deleteUserById(userId: string): Promise<void> {
+    await db.delete(users).where(eq(users.id, userId));
+  },
+
   async applyPasswordReset(userId: string, passwordHash: string): Promise<void> {
     const now = new Date();
     await db.transaction(async (tx) => {

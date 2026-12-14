@@ -17,6 +17,39 @@ import {
   type UserRow,
 } from '../repositories/authRepository.ts';
 
+import { sendPasswordResetEmail } from './emailService.ts';
+
+/** Largo mínimo de contraseña para cuentas nuevas y cambios de contraseña. */
+export const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 128;
+
+/** Valida una contraseña nueva (registro, recuperación o cambio). */
+export function validateNewPassword(password: string, label = 'La contraseña'): void {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new AppError(400, `${label} debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres.`);
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    throw new AppError(400, `${label} no puede superar ${MAX_PASSWORD_LENGTH} caracteres.`);
+  }
+  if (!/[A-Za-zÁÉÍÓÚáéíóúÑñ]/.test(password) || !/\d/.test(password)) {
+    throw new AppError(400, `${label} debe incluir al menos una letra y un número.`);
+  }
+}
+
+/** Comparación de textos en tiempo constante (evita ataques por tiempo de respuesta). */
+function safeEqual(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+/** URL pública de la app. Nunca se toma de cabeceras del navegador (evita enlaces falsificados). */
+function getPublicAppUrl(): string {
+  const appUrl = process.env['APP_URL']?.trim().replace(/\/$/, '');
+  if (appUrl && /^https?:\/\//.test(appUrl)) return appUrl;
+  return `http://localhost:${process.env['PORT'] || 3000}`;
+}
+
 const ACCOUNT_DISABLED_MESSAGE =
   'Tu cuenta está deshabilitada. Contacta al área de RR. HH. / administración de Batalla Geotech.';
 const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -116,9 +149,10 @@ export async function registerCandidate(input: {
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new AppError(400, 'Ingresa un correo electrónico válido.');
   }
-  if (password.length < 6) {
-    throw new AppError(400, 'La contraseña debe tener al menos 6 caracteres.');
+  if (email.length > 254) {
+    throw new AppError(400, 'El correo electrónico es demasiado largo.');
   }
+  validateNewPassword(password);
 
   try {
     const existing = await authRepository.findUserByEmail(email);
@@ -127,7 +161,7 @@ export async function registerCandidate(input: {
     }
 
     const userId = crypto.randomUUID();
-    const displayName = rawName || email.split('@')[0];
+    const displayName = (rawName || email.split('@')[0]).slice(0, 120);
     const passwordHash = hashPassword(password);
     const { firstName, lastName } = splitFullName(rawName);
 
@@ -182,7 +216,7 @@ export async function loginWithPassword(input: {
       envAdminEmail &&
       envAdminPassword &&
       email === envAdminEmail &&
-      password === envAdminPassword
+      safeEqual(password, envAdminPassword)
     ) {
       const existingAdmin = await authRepository.findUserByEmail(envAdminEmail);
       if (existingAdmin) {
@@ -268,6 +302,14 @@ export async function loginWithFirebaseIdToken(idToken: string): Promise<Authent
 
     let userRow: UserRow;
 
+    // Vincular Google a una cuenta existente solo si Google confirma que el correo es suyo.
+    if (existingByEmail && existingByEmail.uid !== decoded.uid && !decoded.email_verified) {
+      throw new AppError(
+        403,
+        'Tu correo de Google no está verificado. Inicia sesión con tu contraseña.'
+      );
+    }
+
     if (existingByEmail && existingByEmail.uid !== decoded.uid) {
       const targetRole: AuthRole = isEnvAdmin
         ? 'admin'
@@ -347,9 +389,7 @@ export async function setupInitialAdmin(input: {
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new AppError(400, 'Ingresa un correo corporativo válido.');
   }
-  if (password.length < 8) {
-    throw new AppError(400, 'La contraseña de administrador debe tener al menos 8 caracteres.');
-  }
+  validateNewPassword(password, 'La contraseña de administrador');
 
   try {
     const existing = await authRepository.findUserByEmail(email);
@@ -418,6 +458,17 @@ export async function saveCandidateProfile(
     );
   }
 
+  if (
+    firstName.length > 80 ||
+    lastName.length > 80 ||
+    phone.length > 30 ||
+    cityResidence.length > 120 ||
+    birthDate.length > 10 ||
+    (disabilityDetails?.length ?? 0) > 1000
+  ) {
+    throw new AppError(400, 'Uno de los campos del perfil supera el largo permitido.');
+  }
+
   const ageError = validateAdultBirthDate(birthDate);
   if (ageError) {
     throw new AppError(400, ageError);
@@ -463,15 +514,7 @@ export async function saveCandidateProfile(
   }
 }
 
-export async function requestPasswordReset(
-  rawEmail: string,
-  originUrl?: string
-): Promise<{
-  message: string;
-  devResetToken?: string;
-  devResetUrl?: string;
-  expiresInMinutes?: number;
-}> {
+export async function requestPasswordReset(rawEmail: string): Promise<{ message: string }> {
   const email = normalizeEmail(rawEmail || '');
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new AppError(400, 'Ingresa un correo electrónico válido.');
@@ -494,23 +537,19 @@ export async function requestPasswordReset(
       expiresAt,
     });
 
-    const smtpConfigured = Boolean(process.env['SMTP_HOST']?.trim());
-    const baseUrl =
-      originUrl?.replace(/\/$/, '') ||
-      process.env['APP_URL']?.replace(/\/$/, '') ||
-      'http://localhost:3000';
-    const resetUrl = `${baseUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
+    const resetUrl = `${getPublicAppUrl()}/?resetToken=${encodeURIComponent(rawToken)}`;
 
-    if (!smtpConfigured && process.env['NODE_ENV'] !== 'production') {
-      console.info(
-        `[password-reset] (entorno de pruebas sin SMTP) Token generado para ${email}: ${rawToken} | Enlace: ${resetUrl}`
-      );
-      return {
-        message: GENERIC_FORGOT_MESSAGE,
-        devResetToken: rawToken,
-        devResetUrl: resetUrl,
-        expiresInMinutes: 30,
-      };
+    // El código NUNCA se devuelve en la respuesta HTTP: solo viaja por correo.
+    const sent = await sendPasswordResetEmail(userRow.email, resetUrl, rawToken);
+
+    // Solo para pruebas locales sin correo: imprimir el enlace en la consola del servidor
+    // si se activa explícitamente DEV_PRINT_RESET_TOKEN=true (nunca en producción).
+    if (
+      !sent &&
+      process.env['NODE_ENV'] !== 'production' &&
+      process.env['DEV_PRINT_RESET_TOKEN'] === 'true'
+    ) {
+      console.info(`[password-reset][solo-desarrollo] Enlace para ${email}: ${resetUrl}`);
     }
 
     return { message: GENERIC_FORGOT_MESSAGE };
@@ -533,9 +572,7 @@ export async function resetPasswordWithToken(input: {
   if (!rawToken) {
     throw new AppError(400, 'Ingresa el código o enlace de recuperación.');
   }
-  if (newPassword.length < 6) {
-    throw new AppError(400, 'La nueva contraseña debe tener al menos 6 caracteres.');
-  }
+  validateNewPassword(newPassword, 'La nueva contraseña');
 
   try {
     const tokenHash = hashResetToken(rawToken);

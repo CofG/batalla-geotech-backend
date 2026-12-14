@@ -29,6 +29,66 @@ import {
   isStaffRole,
   resolveProtectedSelectionStages,
 } from './recruitmentRules.ts';
+import { validateDocumentFile } from '../utils/fileValidation.ts';
+import { recordAudit } from '../repositories/auditRepository.ts';
+import {
+  sendApplicationReceivedEmail,
+  sendApplicationStatusEmail,
+  sendDocumentRejectedEmail,
+} from './emailService.ts';
+
+const VALID_VACANCY_STATUSES: Vacancy['status'][] = ['activa', 'borrador', 'cerrada'];
+const MAX_DOCUMENTS_PER_APPLICATION = 20;
+
+/** Límites de largo para los textos de una convocatoria/plantilla (evita abusos). */
+function assertVacancyTextLimits(payload: Partial<Vacancy> & { name?: string }) {
+  const limits: Array<[unknown, number, string]> = [
+    [payload.title, 200, 'El título'],
+    [payload.name, 200, 'El nombre de la plantilla'],
+    [payload.area, 200, 'El área'],
+    [payload.location, 200, 'La ubicación'],
+    [payload.companyName, 200, 'El nombre de la empresa'],
+    [payload.description, 20000, 'La descripción'],
+    [payload.aboutCompany, 10000, 'El texto "Sobre la empresa"'],
+  ];
+  for (const [value, max, label] of limits) {
+    if (typeof value === 'string' && value.length > max) {
+      throw new AppError(400, `${label} supera el máximo de ${max} caracteres.`);
+    }
+  }
+  const lists: Array<[unknown, number, string]> = [
+    [payload.requirements, 100, 'requisitos'],
+    [payload.benefits, 100, 'beneficios'],
+    [payload.selectionProcess, 30, 'etapas'],
+    [payload.requiredDocuments, 30, 'documentos requeridos'],
+    [payload.measurementRequirements, 100, 'habilidades a medir'],
+    [payload.exams, 30, 'exámenes'],
+  ];
+  for (const [value, max, label] of lists) {
+    if (Array.isArray(value) && value.length > max) {
+      throw new AppError(400, `Se permiten como máximo ${max} ${label}.`);
+    }
+  }
+  if (payload.status !== undefined && !VALID_VACANCY_STATUSES.includes(payload.status)) {
+    throw new AppError(400, 'Estado de convocatoria inválido.');
+  }
+}
+
+/** Visitantes sin cuenta: se muestran los exámenes (título, cantidad) pero no las preguntas. */
+function hideExamQuestionsForAnonymous(vacancy: Vacancy, user?: AuthenticatedUser | null): Vacancy {
+  if (user) return vacancy;
+  return {
+    ...vacancy,
+    exams: (vacancy.exams || []).map((ex) => ({ ...ex, questions: [] })),
+  };
+}
+
+/** Datos de contacto del postulante para notificaciones por correo. */
+async function getCandidateContact(candidateId: string) {
+  const userRow = await authRepository.findUserById(candidateId);
+  if (!userRow) return null;
+  return { email: userRow.email, name: userRow.fullName };
+}
 
 // ---------- Vacancies ----------
 
@@ -36,7 +96,8 @@ export async function listVacancies(user?: AuthenticatedUser | null): Promise<Va
   try {
     const staff = isStaffRole(user);
     const rows = await recruitmentRepository.findVacancyRows(!staff);
-    return await recruitmentRepository.hydrateVacancies(rows, staff);
+    const hydrated = await recruitmentRepository.hydrateVacancies(rows, staff);
+    return hydrated.map((v) => hideExamQuestionsForAnonymous(v, user));
   } catch (err) {
     handleDbError('listVacancies', err, 'No se pudieron cargar las convocatorias.');
   }
@@ -56,7 +117,7 @@ export async function getVacancyById(
       throw new AppError(403, 'Esta convocatoria no está disponible públicamente.');
     }
     const [hydrated] = await recruitmentRepository.hydrateVacancies([row], staff);
-    return hydrated;
+    return hideExamQuestionsForAnonymous(hydrated, user);
   } catch (err) {
     handleDbError('getVacancyById', err, 'No se pudo obtener el detalle de la convocatoria.');
   }
@@ -69,6 +130,7 @@ export async function createVacancy(
   if (!payload.title?.trim() || !payload.area?.trim() || !payload.location?.trim()) {
     throw new AppError(400, 'Título, área y ubicación son obligatorios.');
   }
+  assertVacancyTextLimits(payload);
 
   try {
     const vacancyId = payload.id?.trim() || crypto.randomUUID();
@@ -121,6 +183,7 @@ export async function updateVacancy(
   payload: Partial<Vacancy>,
   user: AuthenticatedUser
 ): Promise<Vacancy> {
+  assertVacancyTextLimits(payload);
   try {
     const updated = await recruitmentRepository.updateVacancyWithChildren({
       id,
@@ -179,12 +242,20 @@ export async function updateVacancyStatus(
   return updateVacancy(id, { status }, user);
 }
 
-export async function deleteVacancy(id: string): Promise<void> {
+export async function deleteVacancy(id: string, actor?: AuthenticatedUser): Promise<void> {
   try {
+    const existing = await recruitmentRepository.findVacancyRowById(id);
     const deleted = await recruitmentRepository.deleteVacancyById(id);
     if (!deleted) {
       throw new AppError(404, 'La convocatoria no existe.');
     }
+    void recordAudit({
+      actor,
+      action: 'vacancy.deleted',
+      entityType: 'vacancy',
+      entityId: id,
+      details: { title: existing?.title },
+    });
   } catch (err) {
     handleDbError('deleteVacancy', err, 'No se pudo eliminar la convocatoria.');
   }
@@ -208,6 +279,7 @@ export async function createTemplate(
   if (!payload.name?.trim()) {
     throw new AppError(400, 'El nombre de la plantilla es obligatorio.');
   }
+  assertVacancyTextLimits(payload as Partial<Vacancy> & { name?: string });
   try {
     const row = await recruitmentRepository.insertTemplate({
       id: payload.id?.trim() || crypto.randomUUID(),
@@ -241,6 +313,7 @@ export async function updateTemplate(
   id: string,
   payload: Partial<VacancyTemplate>
 ): Promise<VacancyTemplate> {
+  assertVacancyTextLimits(payload as Partial<Vacancy> & { name?: string });
   try {
     const existing = await recruitmentRepository.findTemplateRowById(id);
     if (!existing) {
@@ -292,15 +365,21 @@ export async function deleteTemplate(id: string): Promise<void> {
 
 export async function listApplications(
   user: AuthenticatedUser,
-  vacancyId?: string
+  vacancyId?: string,
+  pagination?: { limit?: number; offset?: number }
 ): Promise<JobApplication[]> {
   try {
+    const staff = isStaffRole(user);
     const rows = await recruitmentRepository.findApplicationRows({
-      staff: isStaffRole(user),
+      staff,
       userId: user.id,
       vacancyId,
+      limit: pagination?.limit,
+      offset: pagination?.offset,
     });
-    return await recruitmentRepository.hydrateApplications(rows);
+    const apps = await recruitmentRepository.hydrateApplications(rows);
+    // Las notas internas de RR. HH. nunca se envían al postulante.
+    return staff ? apps : apps.map((a) => ({ ...a, notes: undefined }));
   } catch (err) {
     handleDbError('listApplications', err, 'No se pudieron cargar las postulaciones.');
   }
@@ -373,17 +452,61 @@ export async function createApplication(
       throw new AppError(400, ageError);
     }
 
+    // Autoevaluación: solo se aceptan habilidades que realmente pertenecen a la convocatoria
+    // (una por habilidad) y el nombre se toma de la BD, no de lo que envía el navegador.
     const measReqs = await recruitmentRepository.findMeasurementRequirements(payload.vacancyId);
-    const reqAnswers = Array.isArray(payload.answers) ? payload.answers : [];
+    const measById = new Map(measReqs.map((m) => [m.id, m]));
+    const seenReq = new Set<string>();
+    const reqAnswers = (Array.isArray(payload.answers) ? payload.answers : [])
+      .filter((a) => a && typeof a.requirementId === 'string' && measById.has(a.requirementId))
+      .filter((a) => (seenReq.has(a.requirementId) ? false : (seenReq.add(a.requirementId), true)))
+      .map((a) => ({
+        requirementId: a.requirementId,
+        skillName: measById.get(a.requirementId)!.skillName,
+        score: Math.max(0, Math.min(5, Math.round(Number(a.score) || 0))),
+      }));
     const matchScorePercentage = calculateMatchScore(measReqs, reqAnswers);
 
-    const docsInput = Array.isArray(payload.uploadedDocuments)
+    const rawDocs = Array.isArray(payload.uploadedDocuments)
       ? payload.uploadedDocuments
       : payload.candidateProfile?.uploadedDocuments || [];
+    if (rawDocs.length > MAX_DOCUMENTS_PER_APPLICATION) {
+      throw new AppError(400, 'Se adjuntaron demasiados documentos.');
+    }
+
+    // Documentos: se valida tipo y tamaño REAL de cada archivo en el servidor.
+    const requiredDocs = await recruitmentRepository.findRequiredDocuments(payload.vacancyId);
+    const requiredById = new Map(requiredDocs.map((d) => [d.id, d]));
+    const seenDocs = new Set<string>();
+    const docsInput: UploadedDocument[] = [];
+    for (const d of rawDocs) {
+      const documentId = String(d?.documentId || '').trim().slice(0, 200);
+      if (!documentId || seenDocs.has(documentId)) continue;
+      seenDocs.add(documentId);
+      const validated = validateDocumentFile({ fileName: d.fileName, fileUrl: d.fileUrl });
+      docsInput.push({
+        ...d,
+        documentId,
+        documentName: (requiredById.get(documentId)?.name || d.documentName || documentId).slice(0, 200),
+        fileName: validated.fileName,
+        fileUrl: validated.fileUrl,
+        fileSize: String(d.fileSize || 'PDF').slice(0, 30),
+        storageProvider: 'local',
+      });
+    }
+
+    // Documentos obligatorios de la convocatoria (si la convocatoria los define).
+    const missingMandatory = requiredDocs.filter((rd) => rd.isMandatory && !seenDocs.has(rd.id));
+    if (missingMandatory.length) {
+      throw new AppError(
+        400,
+        `Falta adjuntar documentos obligatorios: ${missingMandatory.map((m) => m.name).join(', ')}.`
+      );
+    }
 
     const appId = crypto.randomUUID();
-    const sanitizeSnapshotUrl = (url?: string) =>
-      url && url.startsWith('data:') ? undefined : url;
+    // En la "foto" del perfil no se guardan enlaces de archivos (solo nombres).
+    const sanitizeSnapshotUrl = (_url?: string) => undefined;
 
     const mergedProfile: CandidateProfile = {
       ...baseProfile!,
@@ -446,7 +569,14 @@ export async function createApplication(
     });
 
     const [hydrated] = await recruitmentRepository.hydrateApplications([createdRow]);
-    return hydrated;
+
+    void sendApplicationReceivedEmail(
+      user.email,
+      `${mergedProfile.firstName} ${mergedProfile.lastName}`.trim() || user.fullName,
+      vac.title
+    );
+
+    return { ...hydrated, notes: undefined };
   } catch (err) {
     handleDbError('createApplication', err, 'No se pudo enviar tu postulación.');
   }
@@ -458,8 +588,12 @@ export async function updateApplicationStageOrStatus(
     status?: JobApplication['status'];
     currentStageIndex?: number;
     notes?: string;
-  }
+  },
+  actor?: AuthenticatedUser
 ): Promise<JobApplication> {
+  if (typeof input.notes === 'string' && input.notes.length > 5000) {
+    throw new AppError(400, 'Las notas no pueden superar 5000 caracteres.');
+  }
   try {
     const existing = await recruitmentRepository.findApplicationById(id);
     if (!existing) {
@@ -497,6 +631,30 @@ export async function updateApplicationStageOrStatus(
       updatedAt: new Date(),
     });
 
+    const statusChanged = nextStatus !== existing.status;
+    if (statusChanged || nextStageIndex !== existing.currentStageIndex) {
+      void recordAudit({
+        actor,
+        action: 'application.stage_changed',
+        entityType: 'application',
+        entityId: id,
+        details: {
+          from: { status: existing.status, stage: existing.currentStageIndex },
+          to: { status: nextStatus, stage: nextStageIndex },
+        },
+      });
+    }
+
+    if (statusChanged) {
+      void (async () => {
+        const contact = await getCandidateContact(existing.candidateId);
+        const vac = await recruitmentRepository.findVacancyRowById(existing.vacancyId);
+        if (contact && vac) {
+          await sendApplicationStatusEmail(contact.email, contact.name, vac.title, nextStatus);
+        }
+      })().catch((e) => console.error('[email] status:', e));
+    }
+
     const [hydrated] = await recruitmentRepository.hydrateApplications([updated]);
     return hydrated;
   } catch (err) {
@@ -531,6 +689,13 @@ export async function deleteApplication(
     }
 
     await recruitmentRepository.deleteApplicationById(id);
+    void recordAudit({
+      actor: user,
+      action: isStaffRole(user) ? 'application.deleted_by_staff' : 'application.withdrawn',
+      entityType: 'application',
+      entityId: id,
+      details: { vacancyId: existing.vacancyId, candidateId: existing.candidateId },
+    });
   } catch (err) {
     handleDbError('deleteApplication', err, 'No se pudo eliminar la postulación.');
   }
@@ -558,6 +723,9 @@ export async function reviewApplicationDocument(
       'Debes ingresar un comentario obligatorio explicando el motivo del rechazo.'
     );
   }
+  if (comment.length > 1000) {
+    throw new AppError(400, 'El comentario no puede superar 1000 caracteres.');
+  }
 
   try {
     const app = await recruitmentRepository.findApplicationById(applicationId);
@@ -576,6 +744,30 @@ export async function reviewApplicationDocument(
       reviewedByUserId: reviewer.id,
       updatedAt: new Date(),
     });
+
+    void recordAudit({
+      actor: reviewer,
+      action: 'document.reviewed',
+      entityType: 'application_document',
+      entityId: doc.id,
+      details: { applicationId, documentId, status: input.status, comment: comment || undefined },
+    });
+
+    if (input.status === 'Rechazado') {
+      void (async () => {
+        const contact = await getCandidateContact(app.candidateId);
+        const vac = await recruitmentRepository.findVacancyRowById(app.vacancyId);
+        if (contact && vac) {
+          await sendDocumentRejectedEmail(
+            contact.email,
+            contact.name,
+            vac.title,
+            doc.documentName,
+            comment
+          );
+        }
+      })().catch((e) => console.error('[email] document:', e));
+    }
 
     const [hydrated] = await recruitmentRepository.hydrateApplications([app]);
     return hydrated;
@@ -618,38 +810,51 @@ export async function resubmitApplicationDocument(
       );
     }
 
+    // Validación real del archivo (tipo, tamaño) y sin enlaces externos.
+    const validated = validateDocumentFile({ fileName: input.fileName, fileUrl: input.fileUrl });
+    if (validated.fileUrl === '#') {
+      throw new AppError(400, 'Debes adjuntar el nuevo archivo para subsanar el documento.');
+    }
+    const fileSize = String(input.fileSize || 'PDF').slice(0, 30);
+
     const existingDoc = await recruitmentRepository.findApplicationDocument(
       applicationId,
       documentId
     );
     if (existingDoc) {
       await recruitmentRepository.updateApplicationDocumentById(existingDoc.id, {
-        fileName: input.fileName.trim(),
-        fileSize: input.fileSize || 'PDF',
-        fileUrl: input.fileUrl,
-        storageProvider: input.storageProvider === 'google_drive' ? 'google_drive' : 'local',
+        fileName: validated.fileName,
+        fileSize,
+        fileUrl: validated.fileUrl,
+        storageProvider: 'local',
         status: 'Pendiente de revisión',
         comentarioRechazo: null,
         resubmittedAt: new Date(),
         updatedAt: new Date(),
       });
     } else {
+      // Solo se pueden agregar documentos que la convocatoria realmente solicita.
+      const requiredDocs = await recruitmentRepository.findRequiredDocuments(app.vacancyId);
+      const reqDoc = requiredDocs.find((d) => d.id === documentId);
+      if (!reqDoc) {
+        throw new AppError(404, 'Ese documento no forma parte de esta convocatoria.');
+      }
       await recruitmentRepository.insertApplicationDocument({
         id: crypto.randomUUID(),
         applicationId,
         documentId,
-        documentName: documentId,
-        fileName: input.fileName.trim(),
-        fileSize: input.fileSize || 'PDF',
-        fileUrl: input.fileUrl,
-        storageProvider: input.storageProvider === 'google_drive' ? 'google_drive' : 'local',
+        documentName: reqDoc.name,
+        fileName: validated.fileName,
+        fileSize,
+        fileUrl: validated.fileUrl,
+        storageProvider: 'local',
         status: 'Pendiente de revisión',
         resubmittedAt: new Date(),
       });
     }
 
     const [hydrated] = await recruitmentRepository.hydrateApplications([app]);
-    return hydrated;
+    return isStaffRole(user) ? hydrated : { ...hydrated, notes: undefined };
   } catch (err) {
     handleDbError(
       'resubmitApplicationDocument',
@@ -702,9 +907,10 @@ export async function getApplicationDocumentFile(
       };
     }
 
+    // Enlaces externos ya no se sirven ni se redirigen (evita phishing hacia RR. HH.).
     return {
       fileName: doc.fileName,
-      fileUrl: doc.fileUrl,
+      fileUrl: '#',
       mimeType: 'application/octet-stream',
       buffer: null,
     };
@@ -734,6 +940,7 @@ export async function getVacancyExams(
     const allExams = examsMap.get(vacancyId) || [];
 
     if (staff) return allExams;
+    if (!user) return allExams.map((ex) => ({ ...ex, questions: [] }));
 
     if (vac.examAccessMode === 'admin_enabled_only') {
       if (!user) return [];
@@ -868,7 +1075,8 @@ export async function submitExam(
 
 export async function gradeSubmission(
   submissionId: string,
-  scores: Record<string, number>
+  scores: Record<string, number>,
+  actor?: AuthenticatedUser
 ): Promise<ExamSubmission> {
   try {
     const sub = await recruitmentRepository.findSubmissionById(submissionId);
@@ -880,6 +1088,14 @@ export async function gradeSubmission(
       submissionId,
       examId: sub.examId,
       scores,
+    });
+
+    void recordAudit({
+      actor,
+      action: 'exam.graded',
+      entityType: 'exam_submission',
+      entityId: submissionId,
+      details: { totalScore, maxScore: sub.maxScore },
     });
 
     return {

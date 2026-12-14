@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   applicationDocuments,
@@ -222,50 +222,125 @@ export const recruitmentRepository = {
     }));
   },
 
+  /**
+   * Sincroniza los exámenes de una convocatoria SIN borrar los ya existentes.
+   * Antes se borraban todos y se recreaban, y por la eliminación en cascada se perdían
+   * TODAS las respuestas que los postulantes ya habían enviado. Ahora:
+   *  - exámenes/preguntas que siguen existiendo -> se actualizan (se conservan las respuestas)
+   *  - nuevos -> se insertan
+   *  - los que RR. HH. quitó -> se eliminan (solo esos)
+   */
   async replaceVacancyExamsInTx(tx: DbTx, vacancyId: string, exams: VacancyExam[]) {
-    await tx.delete(vacancyExams).where(eq(vacancyExams.vacancyId, vacancyId));
+    const VALID_TYPES = ['single_choice', 'multiple_choice', 'open_text'];
+    const existingExams = await tx
+      .select({ id: vacancyExams.id })
+      .from(vacancyExams)
+      .where(eq(vacancyExams.vacancyId, vacancyId));
+    const existingExamIds = new Set(existingExams.map((e) => e.id));
+    const keptExamIds = new Set<string>();
 
     for (let exIdx = 0; exIdx < exams.length; exIdx++) {
       const ex = exams[exIdx];
-      const examId = ex.id?.trim() || crypto.randomUUID();
-      await tx.insert(vacancyExams).values({
-        id: examId,
-        vacancyId,
-        title: ex.title?.trim() || `Evaluación ${exIdx + 1}`,
-        description: ex.description?.trim() || null,
+      const requestedId = ex.id?.trim();
+      const isExisting = Boolean(requestedId && existingExamIds.has(requestedId));
+
+      let examId: string;
+      const examValues = {
+        title: (ex.title?.trim() || `Evaluación ${exIdx + 1}`).slice(0, 200),
+        description: ex.description?.trim().slice(0, 5000) || null,
         isEnabled: typeof ex.isEnabled === 'boolean' ? ex.isEnabled : true,
         sortOrder: exIdx,
-      });
+      };
+
+      if (isExisting) {
+        examId = requestedId!;
+        await tx.update(vacancyExams).set(examValues).where(eq(vacancyExams.id, examId));
+      } else {
+        // Si el id enviado ya pertenece a OTRA convocatoria, se genera uno nuevo.
+        let candidateId = requestedId || crypto.randomUUID();
+        if (requestedId) {
+          const [clash] = await tx
+            .select({ id: vacancyExams.id })
+            .from(vacancyExams)
+            .where(eq(vacancyExams.id, requestedId))
+            .limit(1);
+          if (clash) candidateId = crypto.randomUUID();
+        }
+        examId = candidateId;
+        await tx.insert(vacancyExams).values({ id: examId, vacancyId, ...examValues });
+      }
+      keptExamIds.add(examId);
+
+      const existingQuestions = isExisting
+        ? await tx
+            .select({ id: examQuestions.id })
+            .from(examQuestions)
+            .where(eq(examQuestions.examId, examId))
+        : [];
+      const existingQIds = new Set(existingQuestions.map((q) => q.id));
+      const keptQIds = new Set<string>();
 
       const questions = Array.isArray(ex.questions) ? ex.questions : [];
       for (let qIdx = 0; qIdx < questions.length; qIdx++) {
         const q = questions[qIdx];
-        const questionId = q.id?.trim() || crypto.randomUUID();
-        await tx.insert(examQuestions).values({
-          id: questionId,
-          examId,
-          text: q.text?.trim() || 'Pregunta sin texto',
-          type: q.type || 'open_text',
-          points: Math.max(1, Number(q.points || 10)),
+        const qRequestedId = q.id?.trim();
+        const qType = VALID_TYPES.includes(q.type) ? q.type : 'open_text';
+        const qValues = {
+          text: (q.text?.trim() || 'Pregunta sin texto').slice(0, 5000),
+          type: qType,
+          points: Math.max(1, Math.min(1000, Number(q.points || 10))),
           sortOrder: qIdx,
-        });
+        };
+
+        let questionId: string;
+        if (qRequestedId && existingQIds.has(qRequestedId)) {
+          questionId = qRequestedId;
+          await tx.update(examQuestions).set(qValues).where(eq(examQuestions.id, questionId));
+          // Las opciones se recrean; las respuestas guardan el índice elegido (optionIndex).
+          await tx.delete(examQuestionOptions).where(eq(examQuestionOptions.questionId, questionId));
+        } else {
+          let newId = qRequestedId || crypto.randomUUID();
+          if (qRequestedId) {
+            const [clash] = await tx
+              .select({ id: examQuestions.id })
+              .from(examQuestions)
+              .where(eq(examQuestions.id, qRequestedId))
+              .limit(1);
+            if (clash) newId = crypto.randomUUID();
+          }
+          questionId = newId;
+          await tx.insert(examQuestions).values({ id: questionId, examId, ...qValues });
+        }
+        keptQIds.add(questionId);
 
         const options = Array.isArray(q.options) ? q.options : [];
         const correctSet = new Set(
           Array.isArray(q.correctOptionIndexes) ? q.correctOptionIndexes : []
         );
-        if (options.length > 0 && q.type !== 'open_text') {
+        if (options.length > 0 && qType !== 'open_text') {
           await tx.insert(examQuestionOptions).values(
             options.map((label, optIdx) => ({
               id: crypto.randomUUID(),
               questionId,
-              label: label.trim() || `Opción ${optIdx + 1}`,
+              label: (String(label ?? '').trim() || `Opción ${optIdx + 1}`).slice(0, 1000),
               isCorrect: correctSet.has(optIdx),
               sortOrder: optIdx,
             }))
           );
         }
       }
+
+      // Eliminar solo las preguntas que RR. HH. quitó de este examen.
+      const removedQIds = [...existingQIds].filter((id) => !keptQIds.has(id));
+      if (removedQIds.length) {
+        await tx.delete(examQuestions).where(inArray(examQuestions.id, removedQIds));
+      }
+    }
+
+    // Eliminar solo los exámenes que RR. HH. quitó de la convocatoria.
+    const removedExamIds = [...existingExamIds].filter((id) => !keptExamIds.has(id));
+    if (removedExamIds.length) {
+      await tx.delete(vacancyExams).where(inArray(vacancyExams.id, removedExamIds));
     }
   },
 
@@ -471,8 +546,22 @@ export const recruitmentRepository = {
         .select()
         .from(applicationMeasurementAnswers)
         .where(inArray(applicationMeasurementAnswers.applicationId, appIds)),
+      // RENDIMIENTO: no se trae el contenido del archivo (file_url puede pesar varios MB
+      // en base64). Solo se calcula si es un archivo embebido o un marcador.
       db
-        .select()
+        .select({
+          id: applicationDocuments.id,
+          applicationId: applicationDocuments.applicationId,
+          documentId: applicationDocuments.documentId,
+          documentName: applicationDocuments.documentName,
+          fileName: applicationDocuments.fileName,
+          fileSize: applicationDocuments.fileSize,
+          isEmbedded: sql<boolean>`left(${applicationDocuments.fileUrl}, 5) = 'data:'`,
+          storageProvider: applicationDocuments.storageProvider,
+          status: applicationDocuments.status,
+          comentarioRechazo: applicationDocuments.comentarioRechazo,
+          resubmittedAt: applicationDocuments.resubmittedAt,
+        })
         .from(applicationDocuments)
         .where(inArray(applicationDocuments.applicationId, appIds)),
       db
@@ -553,10 +642,11 @@ export const recruitmentRepository = {
     const docsByApp = new Map<string, UploadedDocument[]>();
     for (const d of docRows) {
       const arr = docsByApp.get(d.applicationId) || [];
-      const safeUrl =
-        d.fileUrl && d.fileUrl.startsWith('data:')
-          ? `/api/applications/${encodeURIComponent(d.applicationId)}/documents/${encodeURIComponent(d.documentId)}/file`
-          : d.fileUrl;
+      // Archivos embebidos se sirven por la API (con control de permisos).
+      // Enlaces externos antiguos ya no se exponen ('#' = sin vista previa).
+      const safeUrl = d.isEmbedded
+        ? `/api/applications/${encodeURIComponent(d.applicationId)}/documents/${encodeURIComponent(d.documentId)}/file`
+        : '#';
       arr.push({
         id: d.id,
         documentId: d.documentId,
@@ -598,37 +688,31 @@ export const recruitmentRepository = {
     });
   },
 
+  /**
+   * Lista postulaciones. limit/offset son OPCIONALES: si no se envían, se devuelve todo
+   * (comportamiento anterior, el frontend actual no cambia).
+   */
   async findApplicationRows(params: {
     staff: boolean;
     userId: string;
     vacancyId?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<ApplicationRow[]> {
-    if (params.staff) {
-      return params.vacancyId
-        ? db
-            .select()
-            .from(jobApplications)
-            .where(eq(jobApplications.vacancyId, params.vacancyId))
-            .orderBy(desc(jobApplications.submittedAt))
-        : db.select().from(jobApplications).orderBy(desc(jobApplications.submittedAt));
-    }
+    const conditions = [];
+    if (!params.staff) conditions.push(eq(jobApplications.candidateId, params.userId));
+    if (params.vacancyId) conditions.push(eq(jobApplications.vacancyId, params.vacancyId));
 
-    return params.vacancyId
-      ? db
-          .select()
-          .from(jobApplications)
-          .where(
-            and(
-              eq(jobApplications.candidateId, params.userId),
-              eq(jobApplications.vacancyId, params.vacancyId)
-            )
-          )
-          .orderBy(desc(jobApplications.submittedAt))
-      : db
-          .select()
-          .from(jobApplications)
-          .where(eq(jobApplications.candidateId, params.userId))
-          .orderBy(desc(jobApplications.submittedAt));
+    const base = db
+      .select()
+      .from(jobApplications)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(desc(jobApplications.submittedAt))
+      .$dynamic();
+
+    if (params.limit !== undefined) base.limit(params.limit);
+    if (params.offset !== undefined) base.offset(params.offset);
+    return base;
   },
 
   async findApplicationById(id: string): Promise<ApplicationRow | undefined> {
@@ -721,6 +805,17 @@ export const recruitmentRepository = {
   },
 
   // ---------- Documents ----------
+
+  async findRequiredDocuments(vacancyId: string) {
+    return db
+      .select({
+        id: vacancyRequiredDocuments.id,
+        name: vacancyRequiredDocuments.name,
+        isMandatory: vacancyRequiredDocuments.isMandatory,
+      })
+      .from(vacancyRequiredDocuments)
+      .where(eq(vacancyRequiredDocuments.vacancyId, vacancyId));
+  },
 
   async findApplicationDocument(applicationId: string, documentId: string) {
     const [row] = await db

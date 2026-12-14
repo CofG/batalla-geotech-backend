@@ -13,6 +13,13 @@ import {
 import type { AuthenticatedUser } from '../middlewares/auth.ts';
 import { SESSION_COOKIE_NAME, signSessionToken } from '../utils/password.ts';
 import { sendHttpError } from '../errors.ts';
+import {
+  changeOwnPassword,
+  deleteOwnAccount,
+  exportOwnData,
+  logoutEverywhere,
+} from '../services/accountService.ts';
+import { recordAudit } from '../repositories/auditRepository.ts';
 
 function setSessionCookie(res: Response, token: string) {
   res.cookie(SESSION_COOKIE_NAME, token, {
@@ -87,22 +94,82 @@ export const authController = {
   async setupAdmin(req: Request, res: Response) {
     try {
       const user = await setupInitialAdmin(req.body || {});
+      void recordAudit({
+        actor: user,
+        action: 'auth.initial_admin_created',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: req.ip,
+      });
       return respondWithSession(res, user, 201);
     } catch (err) {
       return sendHttpError(res, 'authController', err);
     }
   },
 
-  logout(_req: Request, res: Response) {
+  async logout(req: Request, res: Response) {
+    // Invalida el token en el servidor (antes solo se borraba la cookie y el token
+    // seguía sirviendo hasta 7 días si alguien lo había copiado).
+    if (req.authUser) {
+      try {
+        await logoutEverywhere(req.authUser);
+      } catch (err) {
+        console.error('[authController] logout:', err);
+      }
+    }
     clearSessionCookie(res);
     return res.json({ ok: true });
   },
 
+  async changePassword(req: Request, res: Response) {
+    try {
+      const updatedUser = await changeOwnPassword(req.authUser!, req.body || {});
+      void recordAudit({
+        actor: req.authUser,
+        action: 'auth.password_changed',
+        entityType: 'user',
+        entityId: req.authUser!.id,
+        ipAddress: req.ip,
+      });
+      // Se emite una sesión nueva: las demás sesiones abiertas quedan cerradas.
+      return respondWithSession(res, updatedUser);
+    } catch (err) {
+      return sendHttpError(res, 'authController', err);
+    }
+  },
+
+  async exportMyData(req: Request, res: Response) {
+    try {
+      const data = await exportOwnData(req.authUser!);
+      res.setHeader('Content-Disposition', 'attachment; filename="mis-datos.json"');
+      return res.json(data);
+    } catch (err) {
+      return sendHttpError(res, 'authController', err);
+    }
+  },
+
+  async deleteMyAccount(req: Request, res: Response) {
+    try {
+      const user = req.authUser!;
+      await deleteOwnAccount(user, req.body || {});
+      void recordAudit({
+        actor: null,
+        action: 'account.deleted_by_owner',
+        entityType: 'user',
+        entityId: user.id,
+        details: { email: user.email },
+        ipAddress: req.ip,
+      });
+      clearSessionCookie(res);
+      return res.json({ ok: true });
+    } catch (err) {
+      return sendHttpError(res, 'authController', err);
+    }
+  },
+
   async forgotPassword(req: Request, res: Response) {
     try {
-      const originHeader =
-        typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-      const result = await requestPasswordReset(req.body?.email || '', originHeader);
+      const result = await requestPasswordReset(req.body?.email || '');
       return res.json(result);
     } catch (err) {
       return sendHttpError(res, 'authController', err);

@@ -140,7 +140,7 @@ export function gradeExamSubmissionAnswers(params: {
       gradedAnswers.push({
         questionId: q.id,
         selectedOptionIndexes: [],
-        textAnswer: ans?.textAnswer?.trim() || '',
+        textAnswer: (ans?.textAnswer?.trim() || '').slice(0, 10000),
         pointsAwarded: 0,
         optionIds: [],
       });

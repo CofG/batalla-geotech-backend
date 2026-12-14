@@ -32,6 +32,27 @@ export const users = pgTable(
   ]
 );
 
+// Registro de auditoría: quién hizo qué acción sensible y cuándo.
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: text('id').primaryKey(),
+    actorUserId: text('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    actorEmail: text('actor_email'),
+    action: text('action').notNull(),
+    entityType: text('entity_type').notNull(),
+    entityId: text('entity_id'),
+    details: jsonb('details').$type<Record<string, unknown>>(),
+    ipAddress: text('ip_address'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_audit_logs_actor').on(table.actorUserId),
+    index('idx_audit_logs_entity').on(table.entityType, table.entityId),
+    index('idx_audit_logs_created').on(table.createdAt),
+  ]
+);
+
 export const passwordResetTokens = pgTable(
   'password_reset_tokens',
   {
