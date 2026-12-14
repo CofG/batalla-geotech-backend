@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import { db } from '../db/index.ts';
-import { auditLogs } from '../db/schema.ts';
+import { insertRow } from '../db/index.ts';
 
 export interface AuditEntry {
   actor?: { id: string; email: string } | null;
@@ -17,7 +16,7 @@ export interface AuditEntry {
  */
 export async function recordAudit(entry: AuditEntry): Promise<void> {
   try {
-    await db.insert(auditLogs).values({
+    await insertRow('audit_logs', {
       id: crypto.randomUUID(),
       actorUserId: entry.actor?.id ?? null,
       actorEmail: entry.actor?.email ?? null,
