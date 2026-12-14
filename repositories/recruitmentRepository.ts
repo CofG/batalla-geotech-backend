@@ -1,25 +1,29 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
 import {
-  applicationDocuments,
-  applicationMeasurementAnswers,
-  candidateProfiles,
-  examQuestionOptions,
-  examQuestions,
-  examSubmissionAnswers,
-  examSubmissionSelectedOptions,
-  examSubmissions,
-  jobApplications,
-  measurementRequirements,
-  vacancies,
-  vacancyBenefits,
-  vacancyExams,
-  vacancyRequiredDocuments,
-  vacancyRequirements,
-  vacancyStages,
-  vacancyTemplates,
-} from '../db/schema.ts';
+  camelize,
+  camelizeAll,
+  execute,
+  insertRow,
+  insertRows,
+  query,
+  queryOne,
+  updateById,
+  withTransaction,
+  type Tx,
+} from '../db/index.ts';
+import type {
+  ApplicationDocumentRow,
+  ApplicationRow,
+  CandidateProfileRow,
+  ExamOptionRow,
+  ExamQuestionRow,
+  ExamSubmissionRow,
+  InsertOf,
+  MeasurementRequirementRow,
+  VacancyExamRow,
+  VacancyRow,
+  VacancyTemplateRow,
+} from '../db/types.ts';
 import type {
   CandidateProfile,
   DocumentReviewStatus,
@@ -32,29 +36,113 @@ import type {
   VacancyTemplate,
 } from '../types/recruitment.ts';
 
-export type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-export type VacancyRow = typeof vacancies.$inferSelect;
-export type VacancyTemplateRow = typeof vacancyTemplates.$inferSelect;
-export type ApplicationRow = typeof jobApplications.$inferSelect;
-export type ExamQuestionRow = typeof examQuestions.$inferSelect;
-export type ExamOptionRow = typeof examQuestionOptions.$inferSelect;
+export type DbTx = Tx;
+export type {
+  VacancyRow,
+  VacancyTemplateRow,
+  ApplicationRow,
+  ExamQuestionRow,
+  ExamOptionRow,
+};
+
+type VacancyInsert = InsertOf<
+  VacancyRow,
+  | 'id'
+  | 'title'
+  | 'area'
+  | 'location'
+  | 'workType'
+  | 'contractType'
+  | 'description'
+  | 'aboutCompany'
+  | 'companyName'
+>;
+type TemplateInsert = InsertOf<
+  VacancyTemplateRow,
+  'id' | 'name' | 'title' | 'area' | 'location' | 'workType' | 'contractType' | 'description'
+>;
+type ApplicationInsert = InsertOf<
+  ApplicationRow,
+  'id' | 'vacancyId' | 'candidateId' | 'candidateProfileSnapshot'
+>;
+type ApplicationDocumentInsert = InsertOf<
+  ApplicationDocumentRow,
+  'id' | 'applicationId' | 'documentId' | 'documentName' | 'fileName' | 'fileSize' | 'fileUrl'
+>;
+
+/** Lista de ids para usar como: WHERE x IN (SELECT value FROM OPENJSON(@ids)) */
+const IN_IDS = '(SELECT value FROM OPENJSON(@ids))';
+
+async function selectByIds<T>(
+  table: string,
+  column: string,
+  ids: string[],
+  orderBy = '',
+  tx?: Tx
+): Promise<T[]> {
+  if (!ids.length) return [];
+  const rows = await query(
+    `SELECT * FROM dbo.[${table}] WHERE [${column}] IN ${IN_IDS}${orderBy ? ` ORDER BY ${orderBy}` : ''}`,
+    { ids },
+    tx
+  );
+  return camelizeAll<T>(rows, table);
+}
+
+/**
+ * Borra exámenes y todo lo que depende de ellos. Las entregas (exam_submissions)
+ * se borran primero porque SQL Server no permite la cascada doble que tenía PostgreSQL.
+ */
+async function deleteExamsByIds(tx: Tx, examIds: string[]) {
+  if (!examIds.length) return;
+  await execute(`DELETE FROM dbo.exam_submissions WHERE exam_id IN ${IN_IDS}`, { ids: examIds }, tx);
+  await execute(
+    `UPDATE dbo.exam_submission_selected_options SET option_id = NULL
+     WHERE option_id IN (SELECT o.id FROM dbo.exam_question_options o
+                         JOIN dbo.exam_questions q ON q.id = o.question_id
+                         WHERE q.exam_id IN ${IN_IDS})`,
+    { ids: examIds },
+    tx
+  );
+  await execute(
+    `DELETE FROM dbo.exam_submission_answers
+     WHERE question_id IN (SELECT id FROM dbo.exam_questions WHERE exam_id IN ${IN_IDS})`,
+    { ids: examIds },
+    tx
+  );
+  await execute(`DELETE FROM dbo.vacancy_exams WHERE id IN ${IN_IDS}`, { ids: examIds }, tx);
+}
+
+/** Borra preguntas y lo que depende de ellas (respuestas y opciones elegidas). */
+async function deleteQuestionsByIds(tx: Tx, questionIds: string[]) {
+  if (!questionIds.length) return;
+  await execute(
+    `UPDATE dbo.exam_submission_selected_options SET option_id = NULL
+     WHERE option_id IN (SELECT id FROM dbo.exam_question_options WHERE question_id IN ${IN_IDS})`,
+    { ids: questionIds },
+    tx
+  );
+  await execute(
+    `DELETE FROM dbo.exam_submission_answers WHERE question_id IN ${IN_IDS}`,
+    { ids: questionIds },
+    tx
+  );
+  await execute(`DELETE FROM dbo.exam_questions WHERE id IN ${IN_IDS}`, { ids: questionIds }, tx);
+}
 
 export const recruitmentRepository = {
   // ---------- Vacancies ----------
 
   async findVacancyRows(onlyActive: boolean): Promise<VacancyRow[]> {
-    return onlyActive
-      ? db
-          .select()
-          .from(vacancies)
-          .where(eq(vacancies.status, 'activa'))
-          .orderBy(desc(vacancies.createdAt))
-      : db.select().from(vacancies).orderBy(desc(vacancies.createdAt));
+    const rows = await query(
+      `SELECT * FROM dbo.vacancies${onlyActive ? " WHERE status = N'activa'" : ''} ORDER BY created_at DESC`
+    );
+    return camelizeAll<VacancyRow>(rows);
   },
 
   async findVacancyRowById(id: string): Promise<VacancyRow | undefined> {
-    const [row] = await db.select().from(vacancies).where(eq(vacancies.id, id)).limit(1);
-    return row;
+    const row = await queryOne('SELECT TOP 1 * FROM dbo.vacancies WHERE id = @id', { id });
+    return row ? camelize<VacancyRow>(row) : undefined;
   },
 
   async hydrateExamsForVacancies(
@@ -64,29 +152,26 @@ export const recruitmentRepository = {
     const map = new Map<string, VacancyExam[]>();
     if (!vacancyIds.length) return map;
 
-    const examRows = await db
-      .select()
-      .from(vacancyExams)
-      .where(inArray(vacancyExams.vacancyId, vacancyIds))
-      .orderBy(asc(vacancyExams.sortOrder), asc(vacancyExams.createdAt));
-
+    const examRows = await selectByIds<VacancyExamRow>(
+      'vacancy_exams',
+      'vacancy_id',
+      vacancyIds,
+      'sort_order ASC, created_at ASC'
+    );
     if (!examRows.length) return map;
 
-    const examIds = examRows.map((e) => e.id);
-    const qRows = await db
-      .select()
-      .from(examQuestions)
-      .where(inArray(examQuestions.examId, examIds))
-      .orderBy(asc(examQuestions.sortOrder));
-
-    const qIds = qRows.map((q) => q.id);
-    const optRows = qIds.length
-      ? await db
-          .select()
-          .from(examQuestionOptions)
-          .where(inArray(examQuestionOptions.questionId, qIds))
-          .orderBy(asc(examQuestionOptions.sortOrder))
-      : [];
+    const qRows = await selectByIds<ExamQuestionRow>(
+      'exam_questions',
+      'exam_id',
+      examRows.map((e) => e.id),
+      'sort_order ASC'
+    );
+    const optRows = await selectByIds<ExamOptionRow>(
+      'exam_question_options',
+      'question_id',
+      qRows.map((q) => q.id),
+      'sort_order ASC'
+    );
 
     const optionsByQ = new Map<string, ExamOptionRow[]>();
     for (const opt of optRows) {
@@ -132,39 +217,22 @@ export const recruitmentRepository = {
     return map;
   },
 
-  async hydrateVacancies(
-    rows: VacancyRow[],
-    includeCorrectAnswers: boolean
-  ): Promise<Vacancy[]> {
+  async hydrateVacancies(rows: VacancyRow[], includeCorrectAnswers: boolean): Promise<Vacancy[]> {
     if (!rows.length) return [];
     const ids = rows.map((r) => r.id);
 
+    type Child = { vacancyId: string; text: string; name: string; id: string; isMandatory: boolean };
     const [reqRows, benRows, stageRows, docRows, measRows, examsMap] = await Promise.all([
-      db
-        .select()
-        .from(vacancyRequirements)
-        .where(inArray(vacancyRequirements.vacancyId, ids))
-        .orderBy(asc(vacancyRequirements.sortOrder)),
-      db
-        .select()
-        .from(vacancyBenefits)
-        .where(inArray(vacancyBenefits.vacancyId, ids))
-        .orderBy(asc(vacancyBenefits.sortOrder)),
-      db
-        .select()
-        .from(vacancyStages)
-        .where(inArray(vacancyStages.vacancyId, ids))
-        .orderBy(asc(vacancyStages.sortOrder)),
-      db
-        .select()
-        .from(vacancyRequiredDocuments)
-        .where(inArray(vacancyRequiredDocuments.vacancyId, ids))
-        .orderBy(asc(vacancyRequiredDocuments.sortOrder)),
-      db
-        .select()
-        .from(measurementRequirements)
-        .where(inArray(measurementRequirements.vacancyId, ids))
-        .orderBy(asc(measurementRequirements.sortOrder)),
+      selectByIds<Child>('vacancy_requirements', 'vacancy_id', ids, 'sort_order ASC'),
+      selectByIds<Child>('vacancy_benefits', 'vacancy_id', ids, 'sort_order ASC'),
+      selectByIds<Child>('vacancy_stages', 'vacancy_id', ids, 'sort_order ASC'),
+      selectByIds<Child>('vacancy_required_documents', 'vacancy_id', ids, 'sort_order ASC'),
+      selectByIds<MeasurementRequirementRow>(
+        'measurement_requirements',
+        'vacancy_id',
+        ids,
+        'sort_order ASC'
+      ),
       this.hydrateExamsForVacancies(ids, includeCorrectAnswers),
     ]);
 
@@ -223,19 +291,18 @@ export const recruitmentRepository = {
   },
 
   /**
-   * Sincroniza los exámenes de una convocatoria SIN borrar los ya existentes.
-   * Antes se borraban todos y se recreaban, y por la eliminación en cascada se perdían
-   * TODAS las respuestas que los postulantes ya habían enviado. Ahora:
+   * Sincroniza los exámenes de una convocatoria SIN borrar los ya existentes:
    *  - exámenes/preguntas que siguen existiendo -> se actualizan (se conservan las respuestas)
    *  - nuevos -> se insertan
    *  - los que RR. HH. quitó -> se eliminan (solo esos)
    */
   async replaceVacancyExamsInTx(tx: DbTx, vacancyId: string, exams: VacancyExam[]) {
     const VALID_TYPES = ['single_choice', 'multiple_choice', 'open_text'];
-    const existingExams = await tx
-      .select({ id: vacancyExams.id })
-      .from(vacancyExams)
-      .where(eq(vacancyExams.vacancyId, vacancyId));
+    const existingExams = await query<{ id: string }>(
+      'SELECT id FROM dbo.vacancy_exams WHERE vacancy_id = @vacancyId',
+      { vacancyId },
+      tx
+    );
     const existingExamIds = new Set(existingExams.map((e) => e.id));
     const keptExamIds = new Set<string>();
 
@@ -254,28 +321,29 @@ export const recruitmentRepository = {
 
       if (isExisting) {
         examId = requestedId!;
-        await tx.update(vacancyExams).set(examValues).where(eq(vacancyExams.id, examId));
+        await updateById('vacancy_exams', examId, examValues, tx);
       } else {
-        // Si el id enviado ya pertenece a OTRA convocatoria, se genera uno nuevo.
+        // Si el id enviado ya pertenece a OTRA convocatoria (o se repite), se genera uno nuevo.
         let candidateId = requestedId || crypto.randomUUID();
         if (requestedId) {
-          const [clash] = await tx
-            .select({ id: vacancyExams.id })
-            .from(vacancyExams)
-            .where(eq(vacancyExams.id, requestedId))
-            .limit(1);
+          const clash = await queryOne(
+            'SELECT TOP 1 id FROM dbo.vacancy_exams WHERE id = @id',
+            { id: requestedId },
+            tx
+          );
           if (clash) candidateId = crypto.randomUUID();
         }
         examId = candidateId;
-        await tx.insert(vacancyExams).values({ id: examId, vacancyId, ...examValues });
+        await insertRow('vacancy_exams', { id: examId, vacancyId, ...examValues }, tx);
       }
       keptExamIds.add(examId);
 
       const existingQuestions = isExisting
-        ? await tx
-            .select({ id: examQuestions.id })
-            .from(examQuestions)
-            .where(eq(examQuestions.examId, examId))
+        ? await query<{ id: string }>(
+            'SELECT id FROM dbo.exam_questions WHERE exam_id = @examId',
+            { examId },
+            tx
+          )
         : [];
       const existingQIds = new Set(existingQuestions.map((q) => q.id));
       const keptQIds = new Set<string>();
@@ -293,23 +361,33 @@ export const recruitmentRepository = {
         };
 
         let questionId: string;
-        if (qRequestedId && existingQIds.has(qRequestedId)) {
+        if (qRequestedId && existingQIds.has(qRequestedId) && !keptQIds.has(qRequestedId)) {
           questionId = qRequestedId;
-          await tx.update(examQuestions).set(qValues).where(eq(examQuestions.id, questionId));
-          // Las opciones se recrean; las respuestas guardan el índice elegido (optionIndex).
-          await tx.delete(examQuestionOptions).where(eq(examQuestionOptions.questionId, questionId));
+          await updateById('exam_questions', questionId, qValues, tx);
+          // Las opciones se recrean; las respuestas guardan el índice elegido (option_index).
+          await execute(
+            `UPDATE dbo.exam_submission_selected_options SET option_id = NULL
+             WHERE option_id IN (SELECT id FROM dbo.exam_question_options WHERE question_id = @questionId)`,
+            { questionId },
+            tx
+          );
+          await execute(
+            'DELETE FROM dbo.exam_question_options WHERE question_id = @questionId',
+            { questionId },
+            tx
+          );
         } else {
           let newId = qRequestedId || crypto.randomUUID();
           if (qRequestedId) {
-            const [clash] = await tx
-              .select({ id: examQuestions.id })
-              .from(examQuestions)
-              .where(eq(examQuestions.id, qRequestedId))
-              .limit(1);
+            const clash = await queryOne(
+              'SELECT TOP 1 id FROM dbo.exam_questions WHERE id = @id',
+              { id: qRequestedId },
+              tx
+            );
             if (clash) newId = crypto.randomUUID();
           }
           questionId = newId;
-          await tx.insert(examQuestions).values({ id: questionId, examId, ...qValues });
+          await insertRow('exam_questions', { id: questionId, examId, ...qValues }, tx);
         }
         keptQIds.add(questionId);
 
@@ -318,30 +396,32 @@ export const recruitmentRepository = {
           Array.isArray(q.correctOptionIndexes) ? q.correctOptionIndexes : []
         );
         if (options.length > 0 && qType !== 'open_text') {
-          await tx.insert(examQuestionOptions).values(
+          await insertRows(
+            'exam_question_options',
             options.map((label, optIdx) => ({
               id: crypto.randomUUID(),
               questionId,
               label: (String(label ?? '').trim() || `Opción ${optIdx + 1}`).slice(0, 1000),
               isCorrect: correctSet.has(optIdx),
               sortOrder: optIdx,
-            }))
+            })),
+            tx
           );
         }
       }
 
       // Eliminar solo las preguntas que RR. HH. quitó de este examen.
-      const removedQIds = [...existingQIds].filter((id) => !keptQIds.has(id));
-      if (removedQIds.length) {
-        await tx.delete(examQuestions).where(inArray(examQuestions.id, removedQIds));
-      }
+      await deleteQuestionsByIds(
+        tx,
+        [...existingQIds].filter((id) => !keptQIds.has(id))
+      );
     }
 
     // Eliminar solo los exámenes que RR. HH. quitó de la convocatoria.
-    const removedExamIds = [...existingExamIds].filter((id) => !keptExamIds.has(id));
-    if (removedExamIds.length) {
-      await tx.delete(vacancyExams).where(inArray(vacancyExams.id, removedExamIds));
-    }
+    await deleteExamsByIds(
+      tx,
+      [...existingExamIds].filter((id) => !keptExamIds.has(id))
+    );
   },
 
   async replaceVacancyChildrenInTx(
@@ -351,85 +431,81 @@ export const recruitmentRepository = {
     stagesToSave?: string[]
   ) {
     if (Array.isArray(payload.requirements)) {
-      await tx.delete(vacancyRequirements).where(eq(vacancyRequirements.vacancyId, vacancyId));
+      await execute('DELETE FROM dbo.vacancy_requirements WHERE vacancy_id = @vacancyId', { vacancyId }, tx);
       const cleaned = payload.requirements.map((t) => t.trim()).filter(Boolean);
-      if (cleaned.length) {
-        await tx.insert(vacancyRequirements).values(
-          cleaned.map((text, idx) => ({
-            id: crypto.randomUUID(),
-            vacancyId,
-            text,
-            sortOrder: idx,
-          }))
-        );
-      }
+      await insertRows(
+        'vacancy_requirements',
+        cleaned.map((text, idx) => ({ id: crypto.randomUUID(), vacancyId, text, sortOrder: idx })),
+        tx
+      );
     }
 
     if (Array.isArray(payload.benefits)) {
-      await tx.delete(vacancyBenefits).where(eq(vacancyBenefits.vacancyId, vacancyId));
+      await execute('DELETE FROM dbo.vacancy_benefits WHERE vacancy_id = @vacancyId', { vacancyId }, tx);
       const cleaned = payload.benefits.map((t) => t.trim()).filter(Boolean);
-      if (cleaned.length) {
-        await tx.insert(vacancyBenefits).values(
-          cleaned.map((text, idx) => ({
-            id: crypto.randomUUID(),
-            vacancyId,
-            text,
-            sortOrder: idx,
-          }))
-        );
-      }
+      await insertRows(
+        'vacancy_benefits',
+        cleaned.map((text, idx) => ({ id: crypto.randomUUID(), vacancyId, text, sortOrder: idx })),
+        tx
+      );
     }
 
     if (stagesToSave) {
-      await tx.delete(vacancyStages).where(eq(vacancyStages.vacancyId, vacancyId));
-      await tx.insert(vacancyStages).values(
+      await execute('DELETE FROM dbo.vacancy_stages WHERE vacancy_id = @vacancyId', { vacancyId }, tx);
+      await insertRows(
+        'vacancy_stages',
         stagesToSave.map((name, idx) => ({
           id: crypto.randomUUID(),
           vacancyId,
           name,
           sortOrder: idx,
           isBaseStage: idx < 2,
-        }))
+        })),
+        tx
       );
     }
 
     if (Array.isArray(payload.requiredDocuments)) {
-      await tx
-        .delete(vacancyRequiredDocuments)
-        .where(eq(vacancyRequiredDocuments.vacancyId, vacancyId));
+      await execute(
+        'DELETE FROM dbo.vacancy_required_documents WHERE vacancy_id = @vacancyId',
+        { vacancyId },
+        tx
+      );
       const cleanedDocs = payload.requiredDocuments.filter((d) => d.name?.trim());
-      if (cleanedDocs.length) {
-        await tx.insert(vacancyRequiredDocuments).values(
-          cleanedDocs.map((d, idx) => ({
-            id: d.id?.trim() || crypto.randomUUID(),
-            vacancyId,
-            name: d.name.trim(),
-            isMandatory: Boolean(d.isMandatory),
-            sortOrder: idx,
-          }))
-        );
-      }
+      await insertRows(
+        'vacancy_required_documents',
+        cleanedDocs.map((d, idx) => ({
+          id: d.id?.trim() || crypto.randomUUID(),
+          vacancyId,
+          name: d.name.trim(),
+          isMandatory: Boolean(d.isMandatory),
+          sortOrder: idx,
+        })),
+        tx
+      );
     }
 
     if (Array.isArray(payload.measurementRequirements)) {
-      await tx
-        .delete(measurementRequirements)
-        .where(eq(measurementRequirements.vacancyId, vacancyId));
+      await execute(
+        'DELETE FROM dbo.measurement_requirements WHERE vacancy_id = @vacancyId',
+        { vacancyId },
+        tx
+      );
       const cleanedMeas = payload.measurementRequirements.filter((m) => m.skillName?.trim());
-      if (cleanedMeas.length) {
-        await tx.insert(measurementRequirements).values(
-          cleanedMeas.map((m, idx) => ({
-            id: m.id?.trim() || crypto.randomUUID(),
-            vacancyId,
-            skillName: m.skillName.trim(),
-            category: m.category || 'tecnica',
-            description: m.description?.trim() || null,
-            minScoreExpected: Math.max(0, Math.min(5, Number(m.minScoreExpected ?? 3))),
-            isMandatory: Boolean(m.isMandatory),
-            sortOrder: idx,
-          }))
-        );
-      }
+      await insertRows(
+        'measurement_requirements',
+        cleanedMeas.map((m, idx) => ({
+          id: m.id?.trim() || crypto.randomUUID(),
+          vacancyId,
+          skillName: m.skillName.trim(),
+          category: m.category || 'tecnica',
+          description: m.description?.trim() || null,
+          minScoreExpected: Math.max(0, Math.min(5, Number(m.minScoreExpected ?? 3))),
+          isMandatory: Boolean(m.isMandatory),
+          sortOrder: idx,
+        })),
+        tx
+      );
     }
 
     if (Array.isArray(payload.exams)) {
@@ -438,31 +514,32 @@ export const recruitmentRepository = {
   },
 
   async insertVacancyWithChildren(
-    vacancyValues: typeof vacancies.$inferInsert,
+    vacancyValues: VacancyInsert,
     children: Partial<Vacancy>,
     stagesToSave: string[]
   ): Promise<void> {
-    await db.transaction(async (tx) => {
-      await tx.insert(vacancies).values(vacancyValues);
+    await withTransaction(async (tx) => {
+      await insertRow('vacancies', { ...vacancyValues }, tx);
       await this.replaceVacancyChildrenInTx(tx, vacancyValues.id, children, stagesToSave);
     });
   },
 
   async updateVacancyWithChildren(params: {
     id: string;
-    buildUpdates: (existing: VacancyRow) => Partial<typeof vacancies.$inferInsert>;
+    buildUpdates: (existing: VacancyRow) => Partial<VacancyRow>;
     children: Partial<Vacancy>;
     resolveStages?: (payloadStages: string[] | undefined) => string[] | undefined;
   }): Promise<boolean> {
-    return db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
-        .from(vacancies)
-        .where(eq(vacancies.id, params.id))
-        .limit(1);
-      if (!existing) return false;
+    return withTransaction(async (tx) => {
+      const existingRow = await queryOne(
+        'SELECT TOP 1 * FROM dbo.vacancies WITH (UPDLOCK) WHERE id = @id',
+        { id: params.id },
+        tx
+      );
+      if (!existingRow) return false;
+      const existing = camelize<VacancyRow>(existingRow);
 
-      await tx.update(vacancies).set(params.buildUpdates(existing)).where(eq(vacancies.id, params.id));
+      await updateById('vacancies', params.id, { ...params.buildUpdates(existing) }, tx);
 
       const stagesToSave = params.resolveStages
         ? params.resolveStages(params.children.selectionProcess)
@@ -473,66 +550,60 @@ export const recruitmentRepository = {
   },
 
   async deleteVacancyById(id: string): Promise<boolean> {
-    const deleted = await db
-      .delete(vacancies)
-      .where(eq(vacancies.id, id))
-      .returning({ id: vacancies.id });
-    return deleted.length > 0;
+    return withTransaction(async (tx) => {
+      const exams = await query<{ id: string }>(
+        'SELECT id FROM dbo.vacancy_exams WHERE vacancy_id = @id',
+        { id },
+        tx
+      );
+      await deleteExamsByIds(tx, exams.map((e) => e.id));
+      const deleted = await execute('DELETE FROM dbo.vacancies WHERE id = @id', { id }, tx);
+      return deleted > 0;
+    });
   },
 
   async countVacancyStages(vacancyId: string): Promise<number> {
-    const stages = await db
-      .select({ id: vacancyStages.id })
-      .from(vacancyStages)
-      .where(eq(vacancyStages.vacancyId, vacancyId));
-    return stages.length;
+    const row = await queryOne<{ total: number }>(
+      'SELECT COUNT(*) AS total FROM dbo.vacancy_stages WHERE vacancy_id = @vacancyId',
+      { vacancyId }
+    );
+    return Number(row?.total || 0);
   },
 
-  async findMeasurementRequirements(vacancyId: string) {
-    return db
-      .select()
-      .from(measurementRequirements)
-      .where(eq(measurementRequirements.vacancyId, vacancyId));
+  async findMeasurementRequirements(vacancyId: string): Promise<MeasurementRequirementRow[]> {
+    const rows = await query(
+      'SELECT * FROM dbo.measurement_requirements WHERE vacancy_id = @vacancyId',
+      { vacancyId }
+    );
+    return camelizeAll<MeasurementRequirementRow>(rows);
   },
 
   // ---------- Templates ----------
 
   async findAllTemplateRows(): Promise<VacancyTemplateRow[]> {
-    return db.select().from(vacancyTemplates).orderBy(desc(vacancyTemplates.createdAt));
+    const rows = await query('SELECT * FROM dbo.vacancy_templates ORDER BY created_at DESC');
+    return camelizeAll<VacancyTemplateRow>(rows, 'vacancy_templates');
   },
 
   async findTemplateRowById(id: string): Promise<VacancyTemplateRow | undefined> {
-    const [row] = await db
-      .select()
-      .from(vacancyTemplates)
-      .where(eq(vacancyTemplates.id, id))
-      .limit(1);
-    return row;
+    const row = await queryOne('SELECT TOP 1 * FROM dbo.vacancy_templates WHERE id = @id', { id });
+    return row ? camelize<VacancyTemplateRow>(row, 'vacancy_templates') : undefined;
   },
 
-  async insertTemplate(values: typeof vacancyTemplates.$inferInsert): Promise<VacancyTemplateRow> {
-    const [row] = await db.insert(vacancyTemplates).values(values).returning();
-    return row;
+  async insertTemplate(values: TemplateInsert): Promise<VacancyTemplateRow> {
+    return insertRow<VacancyTemplateRow>('vacancy_templates', { ...values });
   },
 
   async updateTemplateById(
     id: string,
-    values: Partial<typeof vacancyTemplates.$inferInsert>
+    values: Partial<VacancyTemplateRow>
   ): Promise<VacancyTemplateRow> {
-    const [row] = await db
-      .update(vacancyTemplates)
-      .set(values)
-      .where(eq(vacancyTemplates.id, id))
-      .returning();
-    return row;
+    return (await updateById<VacancyTemplateRow>('vacancy_templates', id, { ...values }))!;
   },
 
   async deleteTemplateById(id: string): Promise<boolean> {
-    const deleted = await db
-      .delete(vacancyTemplates)
-      .where(eq(vacancyTemplates.id, id))
-      .returning({ id: vacancyTemplates.id });
-    return deleted.length > 0;
+    const deleted = await execute('DELETE FROM dbo.vacancy_templates WHERE id = @id', { id });
+    return deleted > 0;
   },
 
   // ---------- Applications ----------
@@ -541,51 +612,56 @@ export const recruitmentRepository = {
     if (!appRows.length) return [];
     const appIds = appRows.map((a) => a.id);
 
+    type MeasAnswer = { applicationId: string; requirementId: string; skillName: string; score: number };
+    type DocLite = Omit<ApplicationDocumentRow, 'fileUrl' | 'reviewedByUserId' | 'updatedAt'> & {
+      isEmbedded: boolean | number;
+    };
+
     const [measRows, docRows, subRows] = await Promise.all([
-      db
-        .select()
-        .from(applicationMeasurementAnswers)
-        .where(inArray(applicationMeasurementAnswers.applicationId, appIds)),
+      selectByIds<MeasAnswer>('application_measurement_answers', 'application_id', appIds),
       // RENDIMIENTO: no se trae el contenido del archivo (file_url puede pesar varios MB
       // en base64). Solo se calcula si es un archivo embebido o un marcador.
-      db
-        .select({
-          id: applicationDocuments.id,
-          applicationId: applicationDocuments.applicationId,
-          documentId: applicationDocuments.documentId,
-          documentName: applicationDocuments.documentName,
-          fileName: applicationDocuments.fileName,
-          fileSize: applicationDocuments.fileSize,
-          isEmbedded: sql<boolean>`left(${applicationDocuments.fileUrl}, 5) = 'data:'`,
-          storageProvider: applicationDocuments.storageProvider,
-          status: applicationDocuments.status,
-          comentarioRechazo: applicationDocuments.comentarioRechazo,
-          resubmittedAt: applicationDocuments.resubmittedAt,
-        })
-        .from(applicationDocuments)
-        .where(inArray(applicationDocuments.applicationId, appIds)),
-      db
-        .select()
-        .from(examSubmissions)
-        .where(inArray(examSubmissions.applicationId, appIds))
-        .orderBy(asc(examSubmissions.submittedAt)),
+      query<DocLite>(
+        `SELECT id,
+                application_id      AS applicationId,
+                document_id         AS documentId,
+                document_name       AS documentName,
+                file_name           AS fileName,
+                file_size           AS fileSize,
+                CAST(CASE WHEN LEFT(file_url, 5) = 'data:' THEN 1 ELSE 0 END AS BIT) AS isEmbedded,
+                storage_provider    AS storageProvider,
+                status,
+                comentario_rechazo  AS comentarioRechazo,
+                resubmitted_at      AS resubmittedAt
+         FROM dbo.application_documents
+         WHERE application_id IN ${IN_IDS}`,
+        { ids: appIds }
+      ),
+      selectByIds<ExamSubmissionRow>(
+        'exam_submissions',
+        'application_id',
+        appIds,
+        'submitted_at ASC'
+      ),
     ]);
 
-    const subIds = subRows.map((s) => s.id);
-    const subAnsRows = subIds.length
-      ? await db
-          .select()
-          .from(examSubmissionAnswers)
-          .where(inArray(examSubmissionAnswers.submissionId, subIds))
-      : [];
-
-    const subAnsIds = subAnsRows.map((a) => a.id);
-    const selOptRows = subAnsIds.length
-      ? await db
-          .select()
-          .from(examSubmissionSelectedOptions)
-          .where(inArray(examSubmissionSelectedOptions.submissionAnswerId, subAnsIds))
-      : [];
+    type SubAnswer = {
+      id: string;
+      submissionId: string;
+      questionId: string;
+      textAnswer: string | null;
+      pointsAwarded: number;
+    };
+    const subAnsRows = await selectByIds<SubAnswer>(
+      'exam_submission_answers',
+      'submission_id',
+      subRows.map((s) => s.id)
+    );
+    const selOptRows = await selectByIds<{ submissionAnswerId: string; optionIndex: number }>(
+      'exam_submission_selected_options',
+      'submission_answer_id',
+      subAnsRows.map((a) => a.id)
+    );
 
     const selByAns = new Map<string, number[]>();
     for (const s of selOptRows) {
@@ -594,7 +670,7 @@ export const recruitmentRepository = {
       selByAns.set(s.submissionAnswerId, arr);
     }
 
-    const ansBySub = new Map<string, typeof subAnsRows>();
+    const ansBySub = new Map<string, SubAnswer[]>();
     for (const a of subAnsRows) {
       const arr = ansBySub.get(a.submissionId) || [];
       arr.push(a);
@@ -632,7 +708,7 @@ export const recruitmentRepository = {
       subsByApp.set(s.applicationId, list);
     }
 
-    const measByApp = new Map<string, typeof measRows>();
+    const measByApp = new Map<string, MeasAnswer[]>();
     for (const m of measRows) {
       const arr = measByApp.get(m.applicationId) || [];
       arr.push(m);
@@ -663,7 +739,7 @@ export const recruitmentRepository = {
     }
 
     return appRows.map((a) => {
-      const snapshot = a.candidateProfileSnapshot as unknown as CandidateProfile;
+      const snapshot = (a.candidateProfileSnapshot || {}) as unknown as CandidateProfile;
       const docs = docsByApp.get(a.id) || snapshot.uploadedDocuments || [];
       return {
         id: a.id,
@@ -699,149 +775,146 @@ export const recruitmentRepository = {
     limit?: number;
     offset?: number;
   }): Promise<ApplicationRow[]> {
-    const conditions = [];
-    if (!params.staff) conditions.push(eq(jobApplications.candidateId, params.userId));
-    if (params.vacancyId) conditions.push(eq(jobApplications.vacancyId, params.vacancyId));
+    const conditions: string[] = [];
+    const sqlParams: Record<string, unknown> = {};
+    if (!params.staff) {
+      conditions.push('candidate_id = @userId');
+      sqlParams.userId = params.userId;
+    }
+    if (params.vacancyId) {
+      conditions.push('vacancy_id = @vacancyId');
+      sqlParams.vacancyId = params.vacancyId;
+    }
 
-    const base = db
-      .select()
-      .from(jobApplications)
-      .where(conditions.length ? and(...conditions) : undefined)
-      .orderBy(desc(jobApplications.submittedAt))
-      .$dynamic();
+    let text = `SELECT * FROM dbo.job_applications${
+      conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''
+    } ORDER BY submitted_at DESC`;
 
-    if (params.limit !== undefined) base.limit(params.limit);
-    if (params.offset !== undefined) base.offset(params.offset);
-    return base;
+    if (params.limit !== undefined || params.offset !== undefined) {
+      sqlParams.offset = Math.max(0, Math.trunc(params.offset ?? 0));
+      text += ' OFFSET @offset ROWS';
+      if (params.limit !== undefined) {
+        sqlParams.limit = Math.max(0, Math.trunc(params.limit));
+        text += ' FETCH NEXT @limit ROWS ONLY';
+      }
+    }
+
+    const rows = await query(text, sqlParams);
+    return camelizeAll<ApplicationRow>(rows, 'job_applications');
   },
 
   async findApplicationById(id: string): Promise<ApplicationRow | undefined> {
-    const [row] = await db
-      .select()
-      .from(jobApplications)
-      .where(eq(jobApplications.id, id))
-      .limit(1);
-    return row;
+    const row = await queryOne('SELECT TOP 1 * FROM dbo.job_applications WHERE id = @id', { id });
+    return row ? camelize<ApplicationRow>(row, 'job_applications') : undefined;
   },
 
-  async findApplicationByVacancyAndCandidate(vacancyId: string, candidateId: string) {
-    const [row] = await db
-      .select({ id: jobApplications.id, status: jobApplications.status })
-      .from(jobApplications)
-      .where(
-        and(
-          eq(jobApplications.vacancyId, vacancyId),
-          eq(jobApplications.candidateId, candidateId)
-        )
-      )
-      .limit(1);
-    return row;
+  async findApplicationByVacancyAndCandidate(
+    vacancyId: string,
+    candidateId: string
+  ): Promise<{ id: string; status: string } | undefined> {
+    return queryOne(
+      `SELECT TOP 1 id, status FROM dbo.job_applications
+       WHERE vacancy_id = @vacancyId AND candidate_id = @candidateId`,
+      { vacancyId, candidateId }
+    );
   },
 
   async createApplicationTransaction(params: {
     userId: string;
-    profileUpdate: Partial<typeof candidateProfiles.$inferInsert>;
-    applicationInsert: typeof jobApplications.$inferInsert;
+    profileUpdate: Partial<CandidateProfileRow>;
+    applicationInsert: ApplicationInsert;
     measurementAnswers: Array<{ requirementId: string; skillName: string; score: number }>;
     documents: UploadedDocument[];
   }): Promise<ApplicationRow> {
-    return db.transaction(async (tx) => {
-      await tx
-        .update(candidateProfiles)
-        .set(params.profileUpdate)
-        .where(eq(candidateProfiles.userId, params.userId));
-
-      const [inserted] = await tx
-        .insert(jobApplications)
-        .values(params.applicationInsert)
-        .returning();
-
-      if (params.measurementAnswers.length) {
-        await tx.insert(applicationMeasurementAnswers).values(
-          params.measurementAnswers.map((a) => ({
-            id: crypto.randomUUID(),
-            applicationId: params.applicationInsert.id,
-            requirementId: a.requirementId,
-            skillName: a.skillName,
-            score: Math.max(0, Math.min(5, Number(a.score || 0))),
-          }))
-        );
+    return withTransaction(async (tx) => {
+      const profile = await queryOne<{ id: string }>(
+        'SELECT TOP 1 id FROM dbo.candidate_profiles WHERE user_id = @userId',
+        { userId: params.userId },
+        tx
+      );
+      if (profile) {
+        await updateById('candidate_profiles', profile.id, { ...params.profileUpdate }, tx);
       }
 
-      if (params.documents.length) {
-        await tx.insert(applicationDocuments).values(
-          params.documents.map((d) => ({
-            id: crypto.randomUUID(),
-            applicationId: params.applicationInsert.id,
-            documentId: d.documentId,
-            documentName: d.documentName,
-            fileName: d.fileName,
-            fileSize: d.fileSize || 'PDF',
-            fileUrl: d.fileUrl || '#',
-            storageProvider: d.storageProvider === 'google_drive' ? 'google_drive' : 'local',
-            status: 'Pendiente de revisión',
-          }))
-        );
-      }
+      const inserted = await insertRow<ApplicationRow>(
+        'job_applications',
+        { ...params.applicationInsert },
+        tx
+      );
+
+      await insertRows(
+        'application_measurement_answers',
+        params.measurementAnswers.map((a) => ({
+          id: crypto.randomUUID(),
+          applicationId: params.applicationInsert.id,
+          requirementId: a.requirementId,
+          skillName: a.skillName,
+          score: Math.max(0, Math.min(5, Number(a.score || 0))),
+        })),
+        tx
+      );
+
+      await insertRows(
+        'application_documents',
+        params.documents.map((d) => ({
+          id: crypto.randomUUID(),
+          applicationId: params.applicationInsert.id,
+          documentId: d.documentId,
+          documentName: d.documentName,
+          fileName: d.fileName,
+          fileSize: d.fileSize || 'PDF',
+          fileUrl: d.fileUrl || '#',
+          storageProvider: d.storageProvider === 'google_drive' ? 'google_drive' : 'local',
+          status: 'Pendiente de revisión',
+        })),
+        tx
+      );
 
       return inserted;
     });
   },
 
-  async updateApplication(
-    id: string,
-    values: Partial<typeof jobApplications.$inferInsert>
-  ): Promise<ApplicationRow> {
-    const [row] = await db
-      .update(jobApplications)
-      .set(values)
-      .where(eq(jobApplications.id, id))
-      .returning();
-    return row;
+  async updateApplication(id: string, values: Partial<ApplicationRow>): Promise<ApplicationRow> {
+    return (await updateById<ApplicationRow>('job_applications', id, { ...values }))!;
   },
 
   async deleteApplicationById(id: string): Promise<void> {
-    await db.delete(jobApplications).where(eq(jobApplications.id, id));
+    await execute('DELETE FROM dbo.job_applications WHERE id = @id', { id });
   },
 
   // ---------- Documents ----------
 
-  async findRequiredDocuments(vacancyId: string) {
-    return db
-      .select({
-        id: vacancyRequiredDocuments.id,
-        name: vacancyRequiredDocuments.name,
-        isMandatory: vacancyRequiredDocuments.isMandatory,
-      })
-      .from(vacancyRequiredDocuments)
-      .where(eq(vacancyRequiredDocuments.vacancyId, vacancyId));
+  async findRequiredDocuments(
+    vacancyId: string
+  ): Promise<Array<{ id: string; name: string; isMandatory: boolean }>> {
+    return query(
+      `SELECT id, name, is_mandatory AS isMandatory
+       FROM dbo.vacancy_required_documents WHERE vacancy_id = @vacancyId`,
+      { vacancyId }
+    );
   },
 
-  async findApplicationDocument(applicationId: string, documentId: string) {
-    const [row] = await db
-      .select()
-      .from(applicationDocuments)
-      .where(
-        and(
-          eq(applicationDocuments.applicationId, applicationId),
-          eq(applicationDocuments.documentId, documentId)
-        )
-      )
-      .limit(1);
-    return row;
+  async findApplicationDocument(
+    applicationId: string,
+    documentId: string
+  ): Promise<ApplicationDocumentRow | undefined> {
+    const row = await queryOne(
+      `SELECT TOP 1 * FROM dbo.application_documents
+       WHERE application_id = @applicationId AND document_id = @documentId`,
+      { applicationId, documentId }
+    );
+    return row ? camelize<ApplicationDocumentRow>(row) : undefined;
   },
 
   async updateApplicationDocumentById(
     id: string,
-    values: Partial<typeof applicationDocuments.$inferInsert>
+    values: Partial<ApplicationDocumentRow>
   ): Promise<void> {
-    await db.update(applicationDocuments).set(values).where(eq(applicationDocuments.id, id));
+    await updateById('application_documents', id, { ...values });
   },
 
-  async insertApplicationDocument(
-    values: typeof applicationDocuments.$inferInsert
-  ): Promise<void> {
-    await db.insert(applicationDocuments).values(values);
+  async insertApplicationDocument(values: ApplicationDocumentInsert): Promise<void> {
+    await insertRows('application_documents', [{ ...values }]);
   },
 
   // ---------- Exams & Submissions ----------
@@ -851,19 +924,16 @@ export const recruitmentRepository = {
     exams: VacancyExam[],
     examAccessMode?: Vacancy['examAccessMode']
   ): Promise<boolean> {
-    return db.transaction(async (tx) => {
-      const [vac] = await tx
-        .select({ id: vacancies.id })
-        .from(vacancies)
-        .where(eq(vacancies.id, vacancyId))
-        .limit(1);
+    return withTransaction(async (tx) => {
+      const vac = await queryOne(
+        'SELECT TOP 1 id FROM dbo.vacancies WITH (UPDLOCK) WHERE id = @vacancyId',
+        { vacancyId },
+        tx
+      );
       if (!vac) return false;
 
       if (examAccessMode === 'all_first_stage' || examAccessMode === 'admin_enabled_only') {
-        await tx
-          .update(vacancies)
-          .set({ examAccessMode, updatedAt: new Date() })
-          .where(eq(vacancies.id, vacancyId));
+        await updateById('vacancies', vacancyId, { examAccessMode, updatedAt: new Date() }, tx);
       }
 
       await this.replaceVacancyExamsInTx(tx, vacancyId, exams);
@@ -871,47 +941,41 @@ export const recruitmentRepository = {
     });
   },
 
-  async findExamInVacancy(examId: string, vacancyId: string) {
-    const [row] = await db
-      .select()
-      .from(vacancyExams)
-      .where(and(eq(vacancyExams.id, examId), eq(vacancyExams.vacancyId, vacancyId)))
-      .limit(1);
-    return row;
+  async findExamInVacancy(examId: string, vacancyId: string): Promise<VacancyExamRow | undefined> {
+    const row = await queryOne(
+      'SELECT TOP 1 * FROM dbo.vacancy_exams WHERE id = @examId AND vacancy_id = @vacancyId',
+      { examId, vacancyId }
+    );
+    return row ? camelize<VacancyExamRow>(row) : undefined;
   },
 
-  async findSubmissionByApplicationAndExam(applicationId: string, examId: string) {
-    const [row] = await db
-      .select({ id: examSubmissions.id })
-      .from(examSubmissions)
-      .where(
-        and(
-          eq(examSubmissions.applicationId, applicationId),
-          eq(examSubmissions.examId, examId)
-        )
-      )
-      .limit(1);
-    return row;
+  async findSubmissionByApplicationAndExam(
+    applicationId: string,
+    examId: string
+  ): Promise<{ id: string } | undefined> {
+    return queryOne(
+      `SELECT TOP 1 id FROM dbo.exam_submissions
+       WHERE application_id = @applicationId AND exam_id = @examId`,
+      { applicationId, examId }
+    );
   },
 
   async findQuestionsAndOptionsByExamId(examId: string): Promise<{
     questions: ExamQuestionRow[];
     optionsByQ: Map<string, ExamOptionRow[]>;
   }> {
-    const questions = await db
-      .select()
-      .from(examQuestions)
-      .where(eq(examQuestions.examId, examId))
-      .orderBy(asc(examQuestions.sortOrder));
+    const questions = camelizeAll<ExamQuestionRow>(
+      await query('SELECT * FROM dbo.exam_questions WHERE exam_id = @examId ORDER BY sort_order ASC', {
+        examId,
+      })
+    );
 
-    const qIds = questions.map((q) => q.id);
-    const optRows = qIds.length
-      ? await db
-          .select()
-          .from(examQuestionOptions)
-          .where(inArray(examQuestionOptions.questionId, qIds))
-          .orderBy(asc(examQuestionOptions.sortOrder))
-      : [];
+    const optRows = await selectByIds<ExamOptionRow>(
+      'exam_question_options',
+      'question_id',
+      questions.map((q) => q.id),
+      'sort_order ASC'
+    );
 
     const optionsByQ = new Map<string, ExamOptionRow[]>();
     for (const o of optRows) {
@@ -940,51 +1004,61 @@ export const recruitmentRepository = {
       optionIds: Array<{ optionId: string | null; optionIndex: number }>;
     }>;
   }): Promise<void> {
-    await db.transaction(async (tx) => {
-      await tx.insert(examSubmissions).values({
-        id: params.submissionId,
-        applicationId: params.applicationId,
-        examId: params.examId,
-        examTitle: params.examTitle,
-        totalScore: params.totalScore,
-        maxScore: params.maxScore,
-        needsManualReview: params.needsManualReview,
-        warningsCount: params.warningsCount,
-        autoSubmittedByWarnings: params.autoSubmittedByWarnings,
-        gradedAt: params.needsManualReview ? null : new Date(),
-      });
+    await withTransaction(async (tx) => {
+      await insertRows(
+        'exam_submissions',
+        [
+          {
+            id: params.submissionId,
+            applicationId: params.applicationId,
+            examId: params.examId,
+            examTitle: params.examTitle,
+            totalScore: params.totalScore,
+            maxScore: params.maxScore,
+            needsManualReview: params.needsManualReview,
+            warningsCount: params.warningsCount,
+            autoSubmittedByWarnings: params.autoSubmittedByWarnings,
+            gradedAt: params.needsManualReview ? null : new Date(),
+          },
+        ],
+        tx
+      );
 
       for (const ga of params.gradedAnswers) {
         const subAnsId = crypto.randomUUID();
-        await tx.insert(examSubmissionAnswers).values({
-          id: subAnsId,
-          submissionId: params.submissionId,
-          questionId: ga.questionId,
-          textAnswer: ga.textAnswer,
-          pointsAwarded: ga.pointsAwarded,
-        });
+        await insertRows(
+          'exam_submission_answers',
+          [
+            {
+              id: subAnsId,
+              submissionId: params.submissionId,
+              questionId: ga.questionId,
+              textAnswer: ga.textAnswer,
+              pointsAwarded: ga.pointsAwarded,
+            },
+          ],
+          tx
+        );
 
-        if (ga.optionIds.length) {
-          await tx.insert(examSubmissionSelectedOptions).values(
-            ga.optionIds.map((item) => ({
-              id: crypto.randomUUID(),
-              submissionAnswerId: subAnsId,
-              optionId: item.optionId,
-              optionIndex: item.optionIndex,
-            }))
-          );
-        }
+        await insertRows(
+          'exam_submission_selected_options',
+          ga.optionIds.map((item) => ({
+            id: crypto.randomUUID(),
+            submissionAnswerId: subAnsId,
+            optionId: item.optionId,
+            optionIndex: item.optionIndex,
+          })),
+          tx
+        );
       }
     });
   },
 
-  async findSubmissionById(submissionId: string) {
-    const [row] = await db
-      .select()
-      .from(examSubmissions)
-      .where(eq(examSubmissions.id, submissionId))
-      .limit(1);
-    return row;
+  async findSubmissionById(submissionId: string): Promise<ExamSubmissionRow | undefined> {
+    const row = await queryOne('SELECT TOP 1 * FROM dbo.exam_submissions WHERE id = @submissionId', {
+      submissionId,
+    });
+    return row ? camelize<ExamSubmissionRow>(row) : undefined;
   },
 
   async applyManualGrading(params: {
@@ -992,21 +1066,27 @@ export const recruitmentRepository = {
     examId: string;
     scores: Record<string, number>;
   }): Promise<{ totalScore: number; updatedAnswers: ExamSubmission['answers'] }> {
-    const qRows = await db
-      .select()
-      .from(examQuestions)
-      .where(eq(examQuestions.examId, params.examId));
+    const qRows = await query<{ id: string; points: number }>(
+      'SELECT id, points FROM dbo.exam_questions WHERE exam_id = @examId',
+      { examId: params.examId }
+    );
     const maxPointsMap = new Map(qRows.map((q) => [q.id, q.points]));
 
-    const ansRows = await db
-      .select()
-      .from(examSubmissionAnswers)
-      .where(eq(examSubmissionAnswers.submissionId, params.submissionId));
+    const ansRows = await query<{
+      id: string;
+      questionId: string;
+      textAnswer: string | null;
+      pointsAwarded: number;
+    }>(
+      `SELECT id, question_id AS questionId, text_answer AS textAnswer, points_awarded AS pointsAwarded
+       FROM dbo.exam_submission_answers WHERE submission_id = @submissionId`,
+      { submissionId: params.submissionId }
+    );
 
     let totalScore = 0;
     const updatedAnswers: ExamSubmission['answers'] = [];
 
-    await db.transaction(async (tx) => {
+    await withTransaction(async (tx) => {
       for (const ans of ansRows) {
         const maxPts = maxPointsMap.get(ans.questionId) ?? 0;
         const proposed = params.scores[ans.questionId];
@@ -1017,15 +1097,18 @@ export const recruitmentRepository = {
 
         totalScore += nextPoints;
 
-        await tx
-          .update(examSubmissionAnswers)
-          .set({ pointsAwarded: nextPoints })
-          .where(eq(examSubmissionAnswers.id, ans.id));
+        await execute(
+          'UPDATE dbo.exam_submission_answers SET points_awarded = @points WHERE id = @id',
+          { points: nextPoints, id: ans.id },
+          tx
+        );
 
-        const selOpts = await tx
-          .select({ optionIndex: examSubmissionSelectedOptions.optionIndex })
-          .from(examSubmissionSelectedOptions)
-          .where(eq(examSubmissionSelectedOptions.submissionAnswerId, ans.id));
+        const selOpts = await query<{ optionIndex: number }>(
+          `SELECT option_index AS optionIndex FROM dbo.exam_submission_selected_options
+           WHERE submission_answer_id = @id`,
+          { id: ans.id },
+          tx
+        );
 
         updatedAnswers.push({
           questionId: ans.questionId,
@@ -1039,14 +1122,12 @@ export const recruitmentRepository = {
         });
       }
 
-      await tx
-        .update(examSubmissions)
-        .set({
-          totalScore,
-          needsManualReview: false,
-          gradedAt: new Date(),
-        })
-        .where(eq(examSubmissions.id, params.submissionId));
+      await updateById(
+        'exam_submissions',
+        params.submissionId,
+        { totalScore, needsManualReview: false, gradedAt: new Date() },
+        tx
+      );
     });
 
     return { totalScore, updatedAnswers };
