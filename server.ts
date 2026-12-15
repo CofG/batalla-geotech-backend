@@ -11,6 +11,7 @@ import { apiLimiter, jsonBodyParser, securityHeaders } from './middlewares/secur
 import { isAzureHost, pingDb } from './db/index.ts';
 import { runMigrations } from './db/migrate.ts';
 import { seedOnce } from './db/seed.ts';
+import { fastapiHealth, fastapiProxy, startFastapi } from './fastapi.ts';
 import { isEmailConfigured } from './services/emailService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -84,9 +85,11 @@ function logStartupWarnings() {
 async function healthHandler(_req: Request, res: Response) {
   try {
     await pingDb();
-    res.json({ ok: true, status: 'ok', database: 'ok', service: 'batalla-geotech-backend' });
+    res.json({ ok: true, status: 'ok', database: 'ok', fastapi: await fastapiHealth(), service: 'batalla-geotech-backend' });
   } catch {
-    res.status(503).json({ ok: false, status: 'error', database: 'unreachable', service: 'batalla-geotech-backend' });
+    res.status(503).json({
+      ok: false, status: 'error', database: 'unreachable', fastapi: await fastapiHealth(), service: 'batalla-geotech-backend',
+    });
   }
 }
 
@@ -108,6 +111,9 @@ export function createApiApp(): Express {
   app.get('/api/health', healthHandler);
 
   app.use('/api', apiLimiter);
+  // Rutas atendidas por FastAPI: se reenvían antes de leer el cuerpo (ver fastapi.ts).
+  // Si FastAPI no está activa, las atiende este mismo backend Node.
+  app.use('/api', fastapiProxy);
   app.use('/api', jsonBodyParser);
 
   // Layered REST API routes
@@ -172,6 +178,8 @@ async function prepareDatabase() {
 export async function startApiServer() {
   logStartupWarnings();
   await prepareDatabase();
+  // FastAPI arranca en segundo plano: si falta Python, la API sigue funcionando con Node.
+  startFastapi().catch((err) => console.error('[fastapi] No se pudo iniciar:', err));
   const port = Number(process.env['PORT'] || 3001);
   const app = createApiApp();
 
