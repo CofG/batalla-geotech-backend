@@ -16,11 +16,6 @@ export interface SessionTokenPayload {
 
 export { SESSION_COOKIE_NAME };
 
-/** Secreto de sesión en uso (también el temporal): FastAPI lo recibe para aceptar las mismas sesiones. */
-export function getSessionSecret(): string {
-  return SESSION_SECRET;
-}
-
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');

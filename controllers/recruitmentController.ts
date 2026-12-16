@@ -78,7 +78,7 @@ export const recruitmentController = {
 
   async deleteVacancy(req: Request, res: Response) {
     try {
-      await deleteVacancy(req.params.id, req.authUser);
+      await deleteVacancy(req.params.id);
       return res.json({ ok: true });
     } catch (err) {
       return sendHttpError(res, 'recruitmentController', err);
@@ -127,14 +127,7 @@ export const recruitmentController = {
     try {
       const vacancyId =
         typeof req.query.vacancyId === 'string' ? req.query.vacancyId : undefined;
-      // Paginación opcional: ?limit=50&offset=0 (sin parámetros = todo, como antes)
-      const limitRaw = Number(req.query.limit);
-      const offsetRaw = Number(req.query.offset);
-      const pagination = {
-        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : undefined,
-        offset: Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : undefined,
-      };
-      const applications = await listApplications(req.authUser!, vacancyId, pagination);
+      const applications = await listApplications(req.authUser!, vacancyId);
       return res.json({ applications });
     } catch (err) {
       return sendHttpError(res, 'recruitmentController', err);
@@ -152,11 +145,7 @@ export const recruitmentController = {
 
   async updateApplicationStageStatus(req: Request, res: Response) {
     try {
-      const application = await updateApplicationStageOrStatus(
-        req.params.id,
-        req.body || {},
-        req.authUser
-      );
+      const application = await updateApplicationStageOrStatus(req.params.id, req.body || {});
       return res.json({ application });
     } catch (err) {
       return sendHttpError(res, 'recruitmentController', err);
@@ -220,12 +209,13 @@ export const recruitmentController = {
           'Content-Disposition',
           buildSafeContentDisposition(file.fileName, isInlineAllowed)
         );
-        // Documentos personales: que ningún proxy ni el navegador los guarde en caché.
-        res.setHeader('Cache-Control', 'private, no-store');
         return res.send(file.buffer);
       }
 
-      // Ya no se redirige a enlaces externos (riesgo de phishing).
+      if (file.fileUrl.startsWith('https://') || file.fileUrl.startsWith('http://')) {
+        return res.redirect(file.fileUrl);
+      }
+
       return res.status(404).json({ error: 'El archivo no tiene vista previa disponible.' });
     } catch (err) {
       return sendHttpError(res, 'recruitmentController', err);
@@ -273,7 +263,7 @@ export const recruitmentController = {
     try {
       const scores =
         req.body?.scores && typeof req.body.scores === 'object' ? req.body.scores : {};
-      const submission = await gradeSubmission(req.params.submissionId, scores, req.authUser);
+      const submission = await gradeSubmission(req.params.submissionId, scores);
       return res.json({ submission });
     } catch (err) {
       return sendHttpError(res, 'recruitmentController', err);

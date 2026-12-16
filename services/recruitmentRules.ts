@@ -1,5 +1,5 @@
 import { AppError } from '../errors.ts';
-import type { JobApplication } from '../types/recruitment.ts';
+import type { JobApplication } from '../../shared/types/recruitment.ts';
 import type { AuthenticatedUser } from '../middlewares/auth.ts';
 import type { ExamOptionRow, ExamQuestionRow } from '../repositories/recruitmentRepository.ts';
 
@@ -140,7 +140,7 @@ export function gradeExamSubmissionAnswers(params: {
       gradedAnswers.push({
         questionId: q.id,
         selectedOptionIndexes: [],
-        textAnswer: (ans?.textAnswer?.trim() || '').slice(0, 10000),
+        textAnswer: ans?.textAnswer?.trim() || '',
         pointsAwarded: 0,
         optionIds: [],
       });

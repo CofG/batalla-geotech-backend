@@ -1,6 +1,6 @@
 import { AppError, handleDbError } from '../errors.ts';
 import type { AuthenticatedUser, AuthRole } from '../middlewares/auth.ts';
-import type { AdminUserRecord, UserAccountStatus } from '../types/recruitment.ts';
+import type { AdminUserRecord, UserAccountStatus } from '../../shared/types/recruitment.ts';
 import {
   usersRepository,
   type AdminUserQueryRow,
