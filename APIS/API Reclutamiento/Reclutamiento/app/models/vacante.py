@@ -1,4 +1,4 @@
-"""Tablas de convocatorias (vacantes) y sus listas hijas. Ya existen en la BD Reclutamiento."""
+# Tablas de vacantes y sus listas.
 from datetime import datetime
 
 from sqlalchemy import Boolean, ForeignKey, Integer, Unicode, UnicodeText, func
@@ -23,7 +23,7 @@ class Vacante(Base):
     status: Mapped[str] = mapped_column("estado", Unicode(32), nullable=False, default="activa")  # activa | borrador | cerrada
     company_name: Mapped[str] = mapped_column("nombre_empresa", Unicode(300), nullable=False)
     company_logo: Mapped[str | None] = mapped_column("logo_empresa", UnicodeText)
-    created_by_user_id: Mapped[int | None] = mapped_column("creado_por_usuario_id", Integer)  # dbo.usuarios.usuario_id
+    created_by_user_id: Mapped[int | None] = mapped_column("creado_por_usuario_id", Integer)  # id de Gestión de Usuarios
     created_at: Mapped[datetime] = mapped_column("creado_en", DATETIMEOFFSET, nullable=False, server_default=func.sysdatetimeoffset())
     updated_at: Mapped[datetime] = mapped_column("actualizado_en", DATETIMEOFFSET, nullable=False, server_default=func.sysdatetimeoffset())
 
@@ -63,8 +63,7 @@ class VacanteDocumento(Base):
 
 
 class RequisitoMedicion(Base):
-    """Habilidades que el postulante se autoevalúa de 0 a 5 (de aquí sale el % de match)."""
-
+    # Habilidades que el candidato se autoevalúa
     __tablename__ = "requisitos_medicion"
     id: Mapped[str] = mapped_column(Unicode(128), primary_key=True)
     vacancy_id: Mapped[str] = mapped_column("vacante_id", ForeignKey("vacantes.id"), nullable=False)

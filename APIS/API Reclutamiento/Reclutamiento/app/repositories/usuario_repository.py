@@ -1,8 +1,4 @@
-﻿"""Datos de usuarios que guarda Reclutamiento: perfil del postulante y códigos de recuperación.
-
-Las cuentas en sí (usuario, contraseña, rol) están en Gestión de Usuarios; aquí todo se
-enlaza por user_id = dbo.usuarios.usuario_id.
-"""
+# Consultas de perfiles y códigos de recuperación.
 from datetime import datetime
 
 from sqlalchemy import func
@@ -24,14 +20,14 @@ class UsuarioRepository:
 
     @staticmethod
     def invalidar_tokens_recuperacion(db: Session, user_id: int, momento: datetime) -> None:
-        """Marca como usados los códigos pendientes del usuario (sin hacer commit)."""
+        """Anula los códigos pendientes del usuario."""
         db.query(TokenRecuperacion).filter(
             TokenRecuperacion.user_id == user_id, TokenRecuperacion.used_at.is_(None)
         ).update({TokenRecuperacion.used_at: momento}, synchronize_session=False)
 
     @staticmethod
     def resumen_candidatos(db: Session, user_ids: list[int]) -> tuple[dict[int, bool], dict[int, int]]:
-        """Para el panel de usuarios: si cada uno tiene el perfil completo y cuántas postulaciones tiene."""
+        """Perfil completo y n.º de postulaciones por usuario."""
         if not user_ids:
             return {}, {}
         perfiles = dict(db.query(PerfilCandidato.user_id, PerfilCandidato.is_complete)
@@ -43,7 +39,6 @@ class UsuarioRepository:
 
     @staticmethod
     def guardar(db: Session, *objetos) -> None:
-        """Agrega/actualiza en una sola transacción y refresca los objetos."""
         db.add_all(objetos)
         db.commit()
         for obj in objetos:

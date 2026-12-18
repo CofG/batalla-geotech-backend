@@ -1,3 +1,4 @@
+# Conexión a la base de datos.
 from sqlalchemy import MetaData, create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -8,13 +9,11 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 class Base(DeclarativeBase):
-    """Base para los modelos. Las tablas las crea migrations/001_esquema_inicial.sql (ver core/migraciones.py).
-    Todas viven en el esquema ESQUEMA_BD (ej. reclutamiento.vacantes), también las referencias ForeignKey("vacantes.id").
-    Las tablas y columnas están en español; cada atributo indica su columna, ej. mapped_column("titulo", ...)."""
-
+    # Todos los modelos usan el esquema reclutamiento.
     metadata = MetaData(schema=ESQUEMA_BD)
 
 
+# Abre una sesión por petición.
 def get_db():
     db = SessionLocal()
     try:

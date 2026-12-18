@@ -1,9 +1,5 @@
-"""Login, registro y perfil.
-
-Las cuentas (usuario, contraseña, rol) viven solo en Gestión de Usuarios; aquí se piden por
-su API (services/gestion_usuarios_client.py). En la BD de Reclutamiento queda solo el perfil
-del postulante y los códigos de recuperación, enlazados por dbo.usuarios.usuario_id.
-"""
+# Login, registro, perfil y recuperación de contraseña.
+# Las cuentas se manejan en Gestión de Usuarios.
 import hashlib
 import re
 import secrets
@@ -26,7 +22,7 @@ EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 CREDENCIALES_INVALIDAS = "Credenciales inválidas. Verifica tu correo y contraseña."
 SIN_ACCESO = ("Tu cuenta no tiene acceso al sistema de Reclutamiento. "
               "Solicítalo al área de TI / administración de Batalla Geotech.")
-MIN_PASSWORD = 8  # mínimo que exige Gestión de Usuarios
+MIN_PASSWORD = 8
 MINUTOS_RECUPERACION = 30
 MENSAJE_RECUPERACION = (
     "Si el correo electrónico está registrado como postulante, enviamos instrucciones para restablecerla. "
@@ -39,7 +35,6 @@ def ahora() -> datetime:
 
 
 def usuario_a_dict(u: UsuarioSesion) -> dict:
-    """Formato de usuario que espera el frontend."""
     return {
         "id": str(u.id),
         "uid": None,
@@ -71,6 +66,7 @@ def perfil_a_dict(p: PerfilCandidato) -> dict:
     }
 
 
+# Utilidades
 def separar_nombre(nombre: str) -> tuple[str, str]:
     partes = nombre.split()
     return (partes[0], " ".join(partes[1:])) if partes else ("", "")
@@ -96,7 +92,7 @@ def validar_mayor_de_edad(valor: str) -> str | None:
 
 
 def generar_username(email: str, existentes: set[str]) -> str:
-    """Gestión de Usuarios exige un username único de 3 a 50 caracteres; se deriva del correo."""
+    """Username único a partir del correo."""
     base = re.sub(r"[^a-z0-9._-]", "", email.split("@")[0].lower())[:44] or "candidato"
     base = base if len(base) >= 3 else f"{base}_pos"
     nombre, n = base, 1
@@ -109,7 +105,7 @@ def generar_username(email: str, existentes: set[str]) -> str:
 class AutenticacionService:
     @staticmethod
     def registrar_candidato(db: Session, email: str, password: str, full_name: str | None) -> tuple[str, int, UsuarioSesion]:
-        """Crea la cuenta en Gestión de Usuarios con el rol Candidato de RECLUTAMIENTO y su perfil aquí."""
+        """Crea la cuenta como Candidato y su perfil."""
         email = email.strip().lower()
         nombre = (full_name or "").strip()
         if not EMAIL_RE.match(email):
@@ -135,7 +131,7 @@ class AutenticacionService:
 
     @staticmethod
     def iniciar_sesion(db: Session, identificador: str, password: str) -> tuple[str, int, UsuarioSesion]:
-        """Valida en Gestión de Usuarios (correo o username). Devuelve (JWT de Batalla, segundos de vigencia, usuario)."""
+        """Login con correo o username."""
         identificador = identificador.strip()
         if not identificador or not password:
             raise HTTPException(400, "Ingresa tu correo electrónico y contraseña.")
@@ -178,13 +174,13 @@ class AutenticacionService:
         perfil.is_complete, perfil.updated_at = True, ahora()
         UsuarioRepository.guardar(db, perfil)
 
-        # El nombre de la cuenta vive en Gestión de Usuarios: se mantiene igual al del perfil.
+        # Mantiene el nombre igual en Gestión de Usuarios
         nombre_completo = f"{nombres} {apellidos}".strip()[:150]
         if nombre_completo != usuario.full_name:
             try:
                 gu.actualizar_usuario(usuario.id, nombre=nombre_completo)
                 sesiones.olvidar(usuario.token)
-            except HTTPException as exc:  # el perfil ya quedó guardado; el nombre se puede sincronizar luego
+            except HTTPException as exc:
                 print(f"[perfil] No se pudo actualizar el nombre en Gestión de Usuarios: {exc.detail}")
         return perfil_a_dict(perfil)
 
@@ -195,8 +191,7 @@ class AutenticacionService:
             raise HTTPException(400, "Ingresa un correo electrónico válido.")
 
         usuario = gu.buscar_por_email(email)
-        # Mismo mensaje exista o no la cuenta, para no revelar qué correos están registrados.
-        # Solo candidatos: el personal (Administrador) cambia su contraseña en Gestión de Usuarios.
+        # Solo candidatos; mismo mensaje exista o no la cuenta
         if (not usuario or not usuario.get("activo")
                 or gu.rol_id_en_reclutamiento(usuario["usuario_id"]) != gu.ids_reclutamiento().rol_candidato):
             return {"message": MENSAJE_RECUPERACION}
@@ -210,7 +205,7 @@ class AutenticacionService:
         ))
 
         if ENTORNO != "desarrollo":
-            return {"message": MENSAJE_RECUPERACION}  # aquí irá el envío por correo
+            return {"message": MENSAJE_RECUPERACION}  # pendiente: envío por correo
         enlace = f"{(origen or APP_URL).rstrip('/')}/?resetToken={quote(codigo)}"
         print(f"[recuperacion] (desarrollo) código para {email}: {codigo} | enlace: {enlace}")
         return {"message": MENSAJE_RECUPERACION, "devResetToken": codigo,
@@ -230,7 +225,7 @@ class AutenticacionService:
         if registro.expires_at < ahora():
             raise HTTPException(400, "El enlace o código de recuperación ha expirado. Solicita uno nuevo.")
 
-        # La contraseña se cambia en Gestión de Usuarios (la guarda con bcrypt).
+        # Se cambia en Gestión de Usuarios
         gu.actualizar_usuario(registro.user_id, password=nueva)
         UsuarioRepository.invalidar_tokens_recuperacion(db, registro.user_id, ahora())
         db.commit()
@@ -242,7 +237,7 @@ def hash_codigo(codigo: str) -> str:
 
 
 def extraer_codigo(valor: str) -> str:
-    """Acepta el código solo o el enlace completo (…?resetToken=XXXX)."""
+    """Acepta el código o el enlace."""
     valor = (valor or "").strip()
     if "resetToken=" in valor:
         return (parse_qs(urlsplit(valor).query).get("resetToken") or [""])[0].strip()

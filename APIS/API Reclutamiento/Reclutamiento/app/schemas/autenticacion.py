@@ -1,9 +1,4 @@
-"""Entradas y salidas de /api/auth y /api/profile.
-
-Los campos van en camelCase porque así los envía y lee el frontend (no se modifica).
-Las entradas tienen valores por defecto para que el servicio devuelva los mismos
-mensajes de error que el backend anterior, en vez del 422 genérico de FastAPI.
-"""
+# Datos de entrada y salida de autenticación y perfil.
 from typing import Literal
 
 from pydantic import BaseModel
@@ -42,7 +37,7 @@ class RestablecerEntrada(BaseModel):
 
 class RecuperacionRespuesta(BaseModel):
     message: str
-    # Solo en ENTORNO=desarrollo (mientras no haya envío de correos):
+    # Solo en desarrollo
     devResetToken: str | None = None
     devResetUrl: str | None = None
     expiresInMinutes: int | None = None

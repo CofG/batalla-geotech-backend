@@ -1,9 +1,4 @@
-"""Crea el esquema y las tablas ejecutando los scripts de Reclutamiento/migrations (001, 002, ...).
-
-Solo crea cosas dentro del esquema propio (ESQUEMA_BD); no toca las tablas que ya
-existen en la base. Cada script se aplica una sola vez y queda anotado en
-<esquema>.migraciones_aplicadas.
-"""
+# Ejecuta los scripts de migrations/ una sola vez cada uno.
 import re
 from pathlib import Path
 
@@ -17,6 +12,7 @@ SEPARADOR_GO = re.compile(r"^\s*GO\s*;?\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def aplicar_migraciones() -> None:
+    # Esquema y tabla de control
     with engine.begin() as con:
         con.exec_driver_sql(f"IF SCHEMA_ID(N'{ESQUEMA_BD}') IS NULL EXEC (N'CREATE SCHEMA {ESQUEMA_BD}')")
         con.exec_driver_sql(f"""
@@ -27,6 +23,7 @@ def aplicar_migraciones() -> None:
               )""")
         aplicadas = set(con.execute(text(f"SELECT nombre FROM {ESQUEMA_BD}.migraciones_aplicadas")).scalars())
 
+    # Scripts pendientes, en orden
     for archivo in sorted(CARPETA.glob("*.sql")):
         if archivo.name in aplicadas:
             continue

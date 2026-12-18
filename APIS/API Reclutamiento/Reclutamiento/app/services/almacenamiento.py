@@ -1,8 +1,4 @@
-"""Guarda los documentos de los postulantes en disco (no en la BD).
-
-El frontend envía cada archivo como "data URL" (base64). Aquí se valida, se decodifica
-y se escribe en ARCHIVOS_DIR/<postulación>/. En la BD solo queda "archivo:<ruta>".
-"""
+# Guarda y lee los documentos de los candidatos en disco.
 import base64
 import binascii
 import re
@@ -15,8 +11,8 @@ from fastapi import HTTPException
 from Reclutamiento.app.core.config import ARCHIVOS_DIR
 
 PREFIJO = "archivo:"
-MAX_BYTES = 6 * 1024 * 1024  # mismo límite que el frontend
-# Mismos tipos que acepta el formulario: .pdf, .doc, .docx, .png, .jpg, .jpeg
+MAX_BYTES = 6 * 1024 * 1024  # 6 MB
+# Tipos permitidos
 EXTENSIONES = {
     "application/pdf": ".pdf",
     "application/msword": ".doc",
@@ -33,7 +29,7 @@ def es_archivo_guardado(file_url: str | None) -> bool:
 
 
 def guardar(data_url: str, carpeta: str, nombre_original: str) -> str:
-    """Valida y escribe el archivo. Devuelve la referencia que se guarda en la BD."""
+    """Valida y guarda el archivo."""
     coincide = DATA_URL_RE.match(data_url or "")
     if not coincide:
         raise HTTPException(400, f'El archivo "{nombre_original}" no tiene un formato válido.')
@@ -47,7 +43,7 @@ def guardar(data_url: str, carpeta: str, nombre_original: str) -> str:
     if len(contenido) > MAX_BYTES:
         raise HTTPException(400, f'El archivo "{nombre_original}" supera el límite máximo permitido de 6 MB.')
 
-    # Nombre aleatorio: nunca se usa el nombre que manda el usuario como ruta.
+    # Nombre aleatorio en disco
     relativa = Path(carpeta) / f"{uuid.uuid4()}{EXTENSIONES[mime]}"
     destino = ARCHIVOS_DIR / relativa
     destino.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +52,7 @@ def guardar(data_url: str, carpeta: str, nombre_original: str) -> str:
 
 
 def leer(file_url: str) -> tuple[bytes, str] | None:
-    """Devuelve (contenido, tipo MIME) o None si no hay archivo. Soporta el formato antiguo data: en BD."""
+    """Devuelve (contenido, tipo) o None."""
     if file_url.startswith("data:"):
         coincide = DATA_URL_RE.match(file_url)
         if not coincide:

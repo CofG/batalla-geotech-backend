@@ -1,0 +1,17 @@
+# Entornos y caché de Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Configuración con contraseñas (usar .env.example)
+.env
+
+# Archivos subidos por los candidatos
+archivos/
+
+# Varios
+*.zip
+*.db
+.vscode/
+.idea/

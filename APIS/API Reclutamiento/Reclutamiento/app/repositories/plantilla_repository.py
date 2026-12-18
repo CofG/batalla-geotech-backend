@@ -1,3 +1,4 @@
+# Consultas de plantillas.
 from sqlalchemy.orm import Session
 
 from Reclutamiento.app.models.plantilla import Plantilla

@@ -1,4 +1,4 @@
-"""Rutas /api/vacancies (convocatorias). Mismas URLs y respuestas que espera el frontend."""
+# Rutas de vacantes.
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
@@ -11,13 +11,13 @@ from Reclutamiento.app.schemas.vacante import (
 from Reclutamiento.app.services.vacante_service import VacanteService
 
 router = APIRouter(prefix="/api/vacancies", tags=["Convocatorias"])
-# exclude_none: los campos vacíos no se envían (igual que "undefined" en el backend anterior).
+# No devolver campos vacíos
 OPCIONES = {"response_model_exclude_none": True}
 
 
 @router.get("", response_model=VacantesEnvoltura, **OPCIONES)
 def listar(db: Session = Depends(get_db), usuario: UsuarioSesion | None = Depends(usuario_opcional)):
-    """Público: solo convocatorias activas. Staff: todas, con respuestas correctas de los exámenes."""
+    """Público: solo activas. Admin: todas."""
     return {"vacancies": VacanteService.listar(db, usuario)}
 
 

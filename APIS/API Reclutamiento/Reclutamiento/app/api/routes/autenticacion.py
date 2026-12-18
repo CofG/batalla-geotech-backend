@@ -1,4 +1,4 @@
-"""Rutas /api/auth y /api/profile con las mismas URLs y respuestas que espera el frontend."""
+# Rutas de login, registro, recuperación y perfil.
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api", tags=["Autenticación"])
 
 
 def responder_sesion(response: Response, resultado: tuple[str, int, UsuarioSesion]) -> dict:
-    """Deja el JWT de Batalla en cookie (para recargar la página) y lo devuelve en el JSON."""
+    """Guarda el token en cookie y lo devuelve."""
     token, segundos, usuario = resultado
     response.set_cookie(
         SESSION_COOKIE_NAME, token, max_age=segundos or None,
@@ -28,7 +28,6 @@ def responder_sesion(response: Response, resultado: tuple[str, int, UsuarioSesio
 
 @router.get("/auth/config", response_model=ConfigRespuesta)
 def configuracion():
-    # Todas las cuentas viven en la API de Gestión de Usuarios: no hay administrador que configurar aquí.
     return {"companyConfigured": True}
 
 
@@ -42,11 +41,13 @@ def iniciar_sesion(datos: LoginEntrada, response: Response, db: Session = Depend
     return responder_sesion(response, AutenticacionService.iniciar_sesion(db, datos.email, datos.password))
 
 
+# Google aún no disponible
 @router.post("/auth/firebase")
 def iniciar_sesion_google():
     raise HTTPException(503, "El inicio de sesión con Google no está disponible por el momento.")
 
 
+# Los admin se crean en Gestión de Usuarios
 @router.post("/auth/setup-admin")
 def configurar_admin():
     raise HTTPException(409, "Las cuentas de Administrador se gestionan en el sistema de Gestión de Usuarios.")
@@ -54,7 +55,6 @@ def configurar_admin():
 
 @router.post("/auth/logout")
 def cerrar_sesion(request: Request, response: Response, credenciales=Depends(esquema_bearer)):
-    # El JWT de Batalla no se puede anular antes de que venza: se borra la cookie y se olvida aquí.
     token = token_de(request, credenciales)
     if token:
         sesiones.olvidar(token)
@@ -62,6 +62,7 @@ def cerrar_sesion(request: Request, response: Response, credenciales=Depends(esq
     return {"ok": True}
 
 
+# Recuperar contraseña
 @router.post("/auth/forgot-password", response_model=RecuperacionRespuesta, response_model_exclude_none=True)
 def olvide_contrasena(datos: RecuperacionEntrada, request: Request, db: Session = Depends(get_db)):
     return AutenticacionService.solicitar_recuperacion(db, datos.email, request.headers.get("origin"))
@@ -74,6 +75,7 @@ def restablecer_contrasena(datos: RestablecerEntrada, response: Response, db: Se
     return resultado
 
 
+# Usuario actual
 @router.get("/auth/me", response_model=MeRespuesta)
 def yo(usuario: UsuarioSesion | None = Depends(usuario_opcional), db: Session = Depends(get_db)):
     if not usuario:
@@ -82,6 +84,7 @@ def yo(usuario: UsuarioSesion | None = Depends(usuario_opcional), db: Session = 
     return {"user": usuario_a_dict(usuario), "profile": perfil}
 
 
+# Perfil del candidato
 @router.get("/profile", response_model=PerfilEnvoltura)
 def obtener_perfil(usuario: UsuarioSesion = Depends(usuario_actual), db: Session = Depends(get_db)):
     return {"profile": AutenticacionService.obtener_perfil(db, usuario.id)}

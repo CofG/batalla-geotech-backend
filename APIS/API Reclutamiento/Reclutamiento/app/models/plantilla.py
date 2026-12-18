@@ -1,3 +1,4 @@
+# Tabla de plantillas de vacante.
 from datetime import datetime
 
 from sqlalchemy import JSON, Integer, Unicode, UnicodeText, func
@@ -8,8 +9,7 @@ from Reclutamiento.app.core.database import Base
 
 
 class Plantilla(Base):
-    """Plantillas reutilizables de convocatoria. Las listas se guardan como texto JSON."""
-
+    # Las listas se guardan como JSON.
     __tablename__ = "plantillas_vacante"
     id: Mapped[str] = mapped_column(Unicode(128), primary_key=True)
     name: Mapped[str] = mapped_column("nombre", Unicode(300), nullable=False)
@@ -27,6 +27,6 @@ class Plantilla(Base):
     benefits: Mapped[list] = mapped_column("beneficios", JSON, nullable=False, default=list)
     measurement_requirements: Mapped[list] = mapped_column("requisitos_medicion", JSON, nullable=False, default=list)
     required_documents: Mapped[list] = mapped_column("documentos_requeridos", JSON, nullable=False, default=list)
-    created_by_user_id: Mapped[int | None] = mapped_column("creado_por_usuario_id", Integer)  # dbo.usuarios.usuario_id
+    created_by_user_id: Mapped[int | None] = mapped_column("creado_por_usuario_id", Integer)  # id de Gestión de Usuarios
     created_at: Mapped[datetime] = mapped_column("creado_en", DATETIMEOFFSET, nullable=False, server_default=func.sysdatetimeoffset())
     updated_at: Mapped[datetime] = mapped_column("actualizado_en", DATETIMEOFFSET, nullable=False, server_default=func.sysdatetimeoffset())

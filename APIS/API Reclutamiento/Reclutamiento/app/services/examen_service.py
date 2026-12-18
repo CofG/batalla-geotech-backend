@@ -1,5 +1,4 @@
-"""Exámenes: obtener/guardar los de una convocatoria, rendirlos y calificarlos.
-Misma calificación que recruitmentRules.ts del backend anterior."""
+# Exámenes: guardar, rendir y calificar.
 import math
 import uuid
 from datetime import datetime, timezone
@@ -8,29 +7,40 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from Reclutamiento.app.models.examen import Examen, Opcion, Pregunta
-from Reclutamiento.app.models.postulacion import EnvioExamen, OpcionSeleccionada, RespuestaExamen
+from Reclutamiento.app.models.postulacion import EnvioExamen, OpcionSeleccionada, RasgoEnvio, RespuestaExamen
 from Reclutamiento.app.core.sesion import UsuarioSesion
 from Reclutamiento.app.repositories.postulacion_repository import PostulacionRepository
 from Reclutamiento.app.repositories.vacante_repository import VacanteRepository, agrupar
 from Reclutamiento.app.schemas.postulacion import CalificacionEntrada, EnvioExamenEntrada
+from Reclutamiento.app.services import psicometria
 from Reclutamiento.app.services.postulacion_service import envio_a_dict, redondear
 from Reclutamiento.app.services.vacante_service import MODOS_EXAMEN, armar_vacantes, es_staff
 
 
-def calificar(preguntas: list[Pregunta], opciones: dict, entrada: EnvioExamenEntrada) -> dict:
-    """Califica automáticamente las preguntas de opción; las abiertas quedan para revisión manual."""
+def calificar(examen: Examen, preguntas: list[Pregunta], opciones: dict, entrada: EnvioExamenEntrada) -> dict:
+    """Califica según el tipo de prueba."""
     advertencias = max(0, min(10, entrada.warningsCount or 0))
+    automatico = bool(entrada.autoSubmittedByWarnings or advertencias >= 3)
     por_pregunta = {r.questionId: r for r in entrada.answers}
+    comun = {"manual": False, "advertencias": advertencias, "auto": automatico}
+
+    categoria = psicometria.categoria_de(examen, preguntas)
+    if categoria == "mini_ipip":
+        return {**psicometria.calificar_mini_ipip(preguntas, por_pregunta), **comun}
+    if categoria == "situational_judgment":
+        return {**psicometria.calificar_juicio(preguntas, opciones, por_pregunta, automatico), **comun}
+
+    # Prueba normal: opción correcta y preguntas abiertas
     total = maximo = 0
     manual = False
-    calificadas = []  # (pregunta, texto, índices elegidos, puntos)
+    calificadas = []
     for p in preguntas:
         maximo += p.points
         r = por_pregunta.get(p.id)
         ops = opciones.get(p.id, [])
         if p.type == "open_text":
             manual = True
-            calificadas.append((p, ((r.textAnswer if r else "") or "").strip(), [], 0))
+            calificadas.append({"pregunta": p, "texto": ((r.textAnswer if r else "") or "").strip(), "elegidos": [], "puntos": 0})
             continue
         elegidos = sorted({i for i in ((r.selectedOptionIndexes if r else None) or []) if 0 <= i < len(ops)})
         correctas = {i for i, o in enumerate(ops) if o.is_correct}
@@ -42,9 +52,9 @@ def calificar(preguntas: list[Pregunta], opciones: dict, entrada: EnvioExamenEnt
             mal = len(elegidos) - bien  # las marcadas incorrectas restan
             puntos = redondear(max(0, (bien - mal) / len(correctas)) * p.points)
         total += puntos
-        calificadas.append((p, None, elegidos, puntos))
-    return {"total": total, "maximo": maximo, "manual": manual, "advertencias": advertencias,
-            "auto": entrada.autoSubmittedByWarnings or advertencias >= 3, "calificadas": calificadas}
+        calificadas.append({"pregunta": p, "elegidos": elegidos, "puntos": puntos})
+    return {**comun, "total": total, "maximo": maximo, "manual": manual, "calificadas": calificadas,
+            "rasgos": [], "perfil": None}
 
 
 def envio_completo(db: Session, envio: EnvioExamen) -> dict:
@@ -63,7 +73,7 @@ class ExamenService:
         if staff:
             return examenes
         if vacante.exam_access_mode == "admin_enabled_only":
-            # Modo B: solo postulantes de esta vacante (no descartados) y solo exámenes habilitados por RR. HH.
+            # Solo exámenes habilitados por el admin
             if not usuario:
                 return []
             propias = [p for p in PostulacionRepository.get_all(db, usuario.id, vacancy_id) if p.status != "Descartado"]
@@ -102,31 +112,44 @@ class ExamenService:
         preguntas = db.query(Pregunta).filter(Pregunta.exam_id == examen_id).order_by(Pregunta.sort_order).all()
         opciones = agrupar(db.query(Opcion).filter(Opcion.question_id.in_([p.id for p in preguntas] or [""]))
                            .order_by(Opcion.sort_order).all(), "question_id")
-        nota = calificar(preguntas, opciones, entrada)
+        nota = calificar(examen, preguntas, opciones, entrada)
 
         envio = EnvioExamen(
             id=str(uuid.uuid4()), application_id=postulacion_id, exam_id=examen_id, exam_title=examen.title,
             total_score=nota["total"], max_score=nota["maximo"], needs_manual_review=nota["manual"],
             warnings_count=nota["advertencias"], auto_submitted_by_warnings=nota["auto"],
-            graded_at=None if nota["manual"] else datetime.now(timezone.utc),
+            graded_at=None if nota["manual"] else datetime.now(timezone.utc), profile_label=nota["perfil"],
         )
         respuestas = []
-        for pregunta, texto, elegidos, puntos in nota["calificadas"]:
-            respuesta = RespuestaExamen(id=str(uuid.uuid4()), submission_id=envio.id, question_id=pregunta.id,
-                                        text_answer=texto, points_awarded=puntos)
+        for c in nota["calificadas"]:
+            pregunta = c["pregunta"]
+            respuesta = RespuestaExamen(
+                id=str(uuid.uuid4()), submission_id=envio.id, question_id=pregunta.id, text_answer=c.get("texto"),
+                points_awarded=c["puntos"], likert_value=c.get("likert"),
+                best_option_index=c.get("mejor"), worst_option_index=c.get("peor"),
+            )
             ops = opciones.get(pregunta.id, [])
             respuestas.append((respuesta, [OpcionSeleccionada(id=str(uuid.uuid4()), submission_answer_id=respuesta.id,
-                                                              option_id=ops[i].id, option_index=i) for i in elegidos]))
-        PostulacionRepository.crear_envio(db, envio, respuestas)
+                                                              option_id=ops[i].id, option_index=i)
+                                           for i in c["elegidos"] if 0 <= i < len(ops)]))
+        # Resultado por rasgo (Mini-IPIP)
+        rasgos = [RasgoEnvio(id=str(uuid.uuid4()), submission_id=envio.id, trait=r["trait"], label=r["label"],
+                             score=r["score"], max_score=r["maxScore"], band=r["band"],
+                             interpretation=r["interpretation"], sort_order=i)
+                  for i, r in enumerate(nota["rasgos"])]
+        PostulacionRepository.crear_envio(db, envio, respuestas, rasgos)
         return envio_completo(db, envio)
 
     @staticmethod
     def calificar_manual(db: Session, envio_id: str, entrada: CalificacionEntrada) -> dict:
-        """RR. HH. asigna puntos (sobre todo a preguntas abiertas). Se limita al máximo de cada pregunta."""
+        """El admin asigna puntos a mano."""
         envio = PostulacionRepository.get_envio(db, envio_id)
         if not envio:
             raise HTTPException(404, "No se encontró la entrega de evaluación.")
-        maximos = {p.id: p.points for p in db.query(Pregunta).filter(Pregunta.exam_id == envio.exam_id)}
+        preguntas = db.query(Pregunta).filter(Pregunta.exam_id == envio.exam_id).all()
+        if psicometria.categoria_de(db.get(Examen, envio.exam_id), preguntas) != "standard":
+            raise HTTPException(400, "Las pruebas psicométricas se califican automáticamente.")
+        maximos = {p.id: p.points for p in preguntas}
         total = 0
         respuestas = PostulacionRepository.respuestas_de_envio(db, envio_id)
         for r in respuestas:

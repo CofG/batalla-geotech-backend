@@ -1,4 +1,4 @@
-"""Reglas de convocatorias. Mismos mensajes y comportamiento que el backend Node anterior."""
+# Vacantes: listar, crear, editar y eliminar.
 import uuid
 from datetime import datetime, timezone
 
@@ -30,7 +30,7 @@ def limpiar(textos: list[str]) -> list[str]:
 
 
 def armar_vacantes(db: Session, filas: list[Vacante], con_respuestas: bool) -> list[dict]:
-    """Convierte filas de BD al formato Vacancy del frontend (con sus listas y exámenes)."""
+    """Vacantes con sus listas y exámenes."""
     if not filas:
         return []
     h = VacanteRepository.get_hijos(db, [v.id for v in filas])
@@ -38,10 +38,16 @@ def armar_vacantes(db: Session, filas: list[Vacante], con_respuestas: bool) -> l
     def pregunta(p) -> dict:
         opciones = h["opciones"].get(p.id, [])
         d = {"id": p.id, "text": p.text, "type": p.type or "open_text", "points": p.points}
+        if p.trait:
+            d["trait"] = p.trait
         if opciones:
             d["options"] = [o.label for o in opciones]
-            if con_respuestas:  # los postulantes nunca reciben las respuestas correctas
+            if con_respuestas:  # solo admin
                 d["correctOptionIndexes"] = [i for i, o in enumerate(opciones) if o.is_correct]
+                # Clave de Juicio Situacional
+                if any(o.best_points is not None for o in opciones):
+                    d["bestPoints"] = {i: o.best_points or 0 for i, o in enumerate(opciones)}
+                    d["worstPoints"] = {i: o.worst_points or 0 for i, o in enumerate(opciones)}
         return d
 
     return [{
@@ -61,13 +67,14 @@ def armar_vacantes(db: Session, filas: list[Vacante], con_respuestas: bool) -> l
         } for m in h["mediciones"].get(v.id, [])],
         "exams": [{
             "id": e.id, "title": e.title, "description": e.description, "isEnabled": e.is_enabled,
+            "examCategory": e.category,
             "questions": [pregunta(p) for p in h["preguntas"].get(e.id, [])],
         } for e in h["examenes"].get(v.id, [])],
     } for v in filas]
 
 
 def guardar_hijos(db: Session, vacancy_id: str, datos: VacanteEntrada, etapas: list[str] | None) -> None:
-    """Solo reemplaza las listas que llegaron (None = no se tocan)."""
+    """Solo cambia las listas enviadas."""
     if datos.requirements is not None:
         VacanteRepository.reemplazar_lista(db, VacanteRequisito, vacancy_id, [{"text": t} for t in limpiar(datos.requirements)])
     if datos.benefits is not None:
@@ -122,12 +129,11 @@ class VacanteService:
             company_name=(datos.companyName or "").strip() or COMPANY_NAME,
             company_logo=datos.companyLogo or None, created_by_user_id=usuario.id,
         )
-        # Al crear, las listas que no llegan se guardan vacías.
         datos = datos.model_copy(update={campo: getattr(datos, campo) or [] for campo in LISTAS})
 
         def cambios():
             db.add(vacante)
-            db.flush()  # la vacante debe existir antes que sus listas hijas
+            db.flush()
             guardar_hijos(db, vacancy_id, datos, etapas if len(etapas) >= 2 else list(ETAPAS_BASE))
 
         VacanteRepository.en_transaccion(db, cambios)
@@ -144,7 +150,6 @@ class VacanteService:
             if len(etapas) < 2:
                 raise HTTPException(400, "Las 2 primeras etapas base de la convocatoria no pueden eliminarse.")
 
-        # Lo que no se envía se conserva.
         for campo, columna in (("title", "title"), ("area", "area"), ("location", "location"),
                                ("description", "description"), ("aboutCompany", "about_company"),
                                ("companyName", "company_name")):
@@ -177,8 +182,8 @@ class VacanteService:
         if not vacante:
             raise HTTPException(404, "La convocatoria no existe.")
         postulaciones = PostulacionRepository.ids_de_vacante(db, vacancy_id)
-        VacanteRepository.delete(db, vacante)  # la BD borra en cascada sus postulaciones
-        for postulacion_id in postulaciones:  # y aquí sus archivos en disco
+        VacanteRepository.delete(db, vacante)
+        for postulacion_id in postulaciones:  # y sus archivos
             almacenamiento.borrar_carpeta(postulacion_id)
 
 

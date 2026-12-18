@@ -1,4 +1,4 @@
-"""Rutas de exámenes. Mismas URLs que espera el frontend."""
+# Rutas de exámenes.
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,7 @@ OPCIONES = {"response_model_exclude_none": True}
 
 @router.get("/vacancies/{vacancy_id}/exams", response_model=ExamenesEnvoltura, **OPCIONES)
 def listar(vacancy_id: str, db: Session = Depends(get_db), usuario: UsuarioSesion | None = Depends(usuario_opcional)):
-    """Staff: todos, con respuestas correctas. Postulante: sin respuestas y según el modo de acceso."""
+    """El admin ve las respuestas; el candidato no."""
     return {"exams": ExamenService.listar(db, vacancy_id, usuario)}
 
 
@@ -24,12 +24,14 @@ def guardar(vacancy_id: str, datos: ExamenesEntrada, db: Session = Depends(get_d
     return {"exams": ExamenService.guardar(db, vacancy_id, datos.exams, datos.examAccessMode)}
 
 
+# Candidato rinde el examen
 @router.post("/applications/{postulacion_id}/exams/{examen_id}/submit", response_model=EnvioEnvoltura, status_code=201)
 def rendir(postulacion_id: str, examen_id: str, datos: EnvioExamenEntrada,
            db: Session = Depends(get_db), usuario: UsuarioSesion = Depends(usuario_actual)):
     return {"submission": ExamenService.rendir(db, postulacion_id, examen_id, usuario, datos)}
 
 
+# Admin califica a mano
 @router.patch("/submissions/{envio_id}/grade", response_model=EnvioEnvoltura)
 def calificar(envio_id: str, datos: CalificacionEntrada, db: Session = Depends(get_db), _: UsuarioSesion = Depends(requiere_staff)):
     return {"submission": ExamenService.calificar_manual(db, envio_id, datos)}

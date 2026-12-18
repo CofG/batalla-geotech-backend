@@ -1,22 +1,9 @@
 /*
-Registra el sistema RECLUTAMIENTO dentro de Gestión de Usuarios.
+Registra Reclutamiento en Gestión de Usuarios. Se ejecuta una sola vez.
+Solo agrega filas: sistema, roles, admin y cuenta de servicio. No cambia tablas.
 
-SOLO INSERTA DATOS (filas). No cambia la estructura de ninguna tabla dbo.* ni el código
-de la API de Gestión de Usuarios. Es idempotente: se puede ejecutar varias veces.
-
-Qué crea:
-  1. dbo.sistemas  -> RECLUTAMIENTO
-  2. dbo.roles     -> "Administrador" (reclutador / RR. HH.) y "Candidato", del sistema RECLUTAMIENTO
-  3. dbo.usuario_roles_sistema -> el usuario $(ADMIN_EMAIL) pasa a ser Administrador en RECLUTAMIENTO
-  4. Cuenta de servicio "svc_reclutamiento" (dbo.usuarios) con el rol "Servicio Reclutamiento"
-     del sistema GESTION_USUARIOS, que solo tiene: USUARIOS.VER/CREAR/EDITAR, SISTEMAS.VER, ROLES.VER.
-     La usa la API de Reclutamiento para registrar candidatos a través de la API de Gestión de Usuarios
-     (POST /api/usuarios exige un token con USUARIOS.CREAR y un candidato nuevo aún no tiene token).
-
-Ejecutar (sqlcmd), pasando el hash bcrypt de la contraseña de la cuenta de servicio:
-  sqlcmd -S <servidor> -E -C -d BatallaProd -f 65001 -i 001_registrar_sistema_reclutamiento.sql ^
-         -v ADMIN_EMAIL="admin@gmail.com" SVC_PASSWORD_HASH="$2b$12$..."
-La contraseña en texto plano va solo en Reclutamiento/.env (USUARIOS_API_SERVICIO_PASSWORD).
+sqlcmd -S <servidor> -E -C -d <base> -f 65001 -i 001_registrar_sistema_reclutamiento.sql ^
+       -v ADMIN_EMAIL="correo_del_admin" SVC_PASSWORD_HASH="hash_bcrypt"
 */
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
@@ -52,7 +39,7 @@ BEGIN TRY
         SET @rol_cand = SCOPE_IDENTITY();
     END;
 
-    -- 3) El administrador indicado también administra RECLUTAMIENTO
+    -- 3) Admin de RECLUTAMIENTO
     SELECT @admin_id = usuario_id FROM usuarios WHERE email = LOWER('$(ADMIN_EMAIL)');
     IF @admin_id IS NULL
         THROW 50001, 'No existe en dbo.usuarios el correo indicado en ADMIN_EMAIL.', 1;
@@ -64,7 +51,7 @@ BEGIN TRY
         INSERT INTO usuario_roles_sistema (usuario_id, sistema_id, rol_id, created_at, updated_at)
         VALUES (@admin_id, @sis_rec, @rol_admin, GETDATE(), GETDATE());
 
-    -- 4) Rol mínimo para la cuenta de servicio, en GESTION_USUARIOS
+    -- 4) Permisos de la cuenta de servicio
     SELECT @sis_gu = sistema_id FROM sistemas WHERE codigo = 'GESTION_USUARIOS';
     IF @sis_gu IS NULL
         THROW 50002, 'No existe el sistema GESTION_USUARIOS.', 1;
@@ -86,7 +73,7 @@ BEGIN TRY
            OR (m.codigo IN ('SISTEMAS', 'ROLES') AND p.accion = 'VER'))
       AND NOT EXISTS (SELECT 1 FROM rol_permisos rp WHERE rp.rol_id = @rol_svc AND rp.permiso_id = p.permiso_id);
 
-    -- Cuenta de servicio
+    -- 5) Cuenta de servicio
     SELECT @svc_id = usuario_id FROM usuarios WHERE username = 'svc_reclutamiento';
     IF @svc_id IS NULL
     BEGIN

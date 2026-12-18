@@ -1,4 +1,4 @@
-"""Rutas /api/templates (plantillas de convocatoria). Solo staff."""
+# Rutas de plantillas de vacante. Solo admin.
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 

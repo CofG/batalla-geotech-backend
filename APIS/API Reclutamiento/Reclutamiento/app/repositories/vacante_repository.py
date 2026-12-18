@@ -1,3 +1,4 @@
+# Consultas de vacantes y exámenes.
 import uuid
 from collections import defaultdict
 
@@ -10,13 +11,16 @@ from Reclutamiento.app.models.vacante import (
     RequisitoMedicion, Vacante, VacanteBeneficio, VacanteDocumento, VacanteEtapa, VacanteRequisito,
 )
 
+CATEGORIAS = ("standard", "mini_ipip", "situational_judgment")
+RASGOS = ("neuroticism", "extraversion", "conscientiousness", "openness", "agreeableness")
+
 ERROR_CON_RESPUESTAS = (
     "No se puede quitar una evaluación, pregunta u opción que ya tiene respuestas de postulantes."
 )
 
 
 def id_libre(db: Session, modelo, id_propuesto: str | None, dueno: dict) -> str:
-    """Usa el id que manda el frontend salvo que esté vacío o ya pertenezca a otro registro padre."""
+    """Usa el id recibido o genera uno nuevo."""
     id_propuesto = (id_propuesto or "").strip()
     if id_propuesto:
         existente = db.get(modelo, id_propuesto)
@@ -25,6 +29,14 @@ def id_libre(db: Session, modelo, id_propuesto: str | None, dueno: dict) -> str:
     return str(uuid.uuid4())
 
 
+# Puntos de la clave para una opción (0 a 2); None si no se configuró
+def punto_clave(puntos: dict | None, indice: int) -> int | None:
+    if puntos is None:
+        return None
+    return max(0, min(2, int(puntos.get(indice) or 0)))
+
+
+# Agrupa filas por un campo
 def agrupar(filas, campo: str) -> dict:
     grupos = defaultdict(list)
     for fila in filas:
@@ -46,7 +58,7 @@ class VacanteRepository:
 
     @staticmethod
     def get_hijos(db: Session, ids: list[str]) -> dict:
-        """Trae todas las listas hijas de varias vacantes en pocas consultas, agrupadas por vacancy_id."""
+        """Listas y exámenes de varias vacantes."""
         def de(modelo):
             return agrupar(db.query(modelo).filter(modelo.vacancy_id.in_(ids)).order_by(modelo.sort_order).all(), "vacancy_id")
 
@@ -62,7 +74,7 @@ class VacanteRepository:
 
     @staticmethod
     def reemplazar_lista(db: Session, modelo, vacancy_id: str, filas: list[dict]) -> None:
-        """Borra la lista hija de la vacante y la vuelve a crear en el orden recibido."""
+        """Reemplaza una lista de la vacante."""
         db.query(modelo).filter(modelo.vacancy_id == vacancy_id).delete(synchronize_session=False)
         for orden, datos in enumerate(filas):
             datos["id"] = id_libre(db, modelo, datos.get("id"), {"vacancy_id": vacancy_id})
@@ -71,7 +83,7 @@ class VacanteRepository:
 
     @staticmethod
     def sincronizar_examenes(db: Session, vacancy_id: str, examenes: list) -> None:
-        """Actualiza/crea/elimina exámenes comparando por id, para NO borrar respuestas ya rendidas."""
+        """Actualiza exámenes sin perder respuestas ya enviadas."""
         actuales = {e.id: e for e in db.query(Examen).filter(Examen.vacancy_id == vacancy_id)}
         conservados = set()
         for orden, ex in enumerate(examenes):
@@ -80,15 +92,16 @@ class VacanteRepository:
             examen.title = ex.title.strip() or f"Evaluación {orden + 1}"
             examen.description = (ex.description or "").strip() or None
             examen.is_enabled = ex.isEnabled if isinstance(ex.isEnabled, bool) else True
+            examen.category = ex.examCategory if ex.examCategory in CATEGORIAS else None
             examen.sort_order = orden
             db.add(examen)
-            db.flush()  # el examen debe existir antes que sus preguntas
+            db.flush()
             conservados.add(examen_id)
             VacanteRepository._sincronizar_preguntas(db, examen_id, ex.questions)
 
         for examen_id, examen in actuales.items():
             if examen_id not in conservados:
-                db.delete(examen)  # la BD borra en cascada sus preguntas y opciones
+                db.delete(examen)
         db.flush()
 
     @staticmethod
@@ -101,12 +114,13 @@ class VacanteRepository:
             pregunta.text = p.text.strip() or "Pregunta sin texto"
             pregunta.type = p.type or "open_text"
             pregunta.points = max(1, int(p.points or 10))
+            pregunta.trait = p.trait if p.trait in RASGOS else None
             pregunta.sort_order = orden
             db.add(pregunta)
             db.flush()
             conservadas.add(pregunta_id)
 
-            # Las opciones no tienen id en el frontend: se comparan por posición.
+            # Opciones por posición
             etiquetas = (p.options or []) if pregunta.type != "open_text" else []
             correctas = set(p.correctOptionIndexes or [])
             existentes = db.query(Opcion).filter(Opcion.question_id == pregunta_id).order_by(Opcion.sort_order).all()
@@ -114,6 +128,9 @@ class VacanteRepository:
                 opcion = existentes[i] if i < len(existentes) else Opcion(id=str(uuid.uuid4()), question_id=pregunta_id)
                 opcion.label = etiqueta.strip() or f"Opción {i + 1}"
                 opcion.is_correct = i in correctas
+                # Clave MEJOR / PEOR (0 a 2)
+                opcion.best_points = punto_clave(p.bestPoints, i)
+                opcion.worst_points = punto_clave(p.worstPoints, i)
                 opcion.sort_order = i
                 db.add(opcion)
             for sobrante in existentes[len(etiquetas):]:
@@ -125,8 +142,7 @@ class VacanteRepository:
 
     @staticmethod
     def en_transaccion(db: Session, cambios) -> None:
-        """Ejecuta todos los cambios y hace commit. Si una llave foránea lo impide
-        (se intentó quitar algo que ya tiene respuestas) deshace TODO y avisa."""
+        """Aplica todo o nada."""
         try:
             cambios()
             db.commit()
@@ -136,7 +152,7 @@ class VacanteRepository:
 
     @staticmethod
     def delete(db: Session, vacante: Vacante) -> None:
-        # La BD borra en cascada listas hijas, exámenes y postulaciones.
+        # Borra en cascada
         db.delete(vacante)
         db.commit()
 

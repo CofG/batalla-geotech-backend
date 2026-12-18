@@ -1,3 +1,4 @@
+# Plantillas de vacante.
 import uuid
 from datetime import datetime, timezone
 
@@ -25,7 +26,6 @@ def plantilla_a_dict(p: Plantilla) -> dict:
 
 
 def a_json(items) -> list[dict]:
-    """Listas de objetos Pydantic → listas de dicts para guardarlas como texto JSON."""
     return [i.model_dump(exclude_none=True) for i in items]
 
 

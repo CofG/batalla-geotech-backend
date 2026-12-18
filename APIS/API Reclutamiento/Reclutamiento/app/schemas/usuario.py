@@ -1,4 +1,4 @@
-"""Panel de usuarios del administrador (/api/users)."""
+# Datos del panel de usuarios.
 from pydantic import BaseModel
 
 

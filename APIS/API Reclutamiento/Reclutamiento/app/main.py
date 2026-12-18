@@ -1,3 +1,4 @@
+# Punto de entrada de la API.
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,16 +14,17 @@ from Reclutamiento.app.api.routes.vacantes import router as vacantes_router
 from Reclutamiento.app.core.config import AUTO_CREATE_TABLES, CORS_ORIGINS, MAX_BODY_MB
 from Reclutamiento.app.core.migraciones import aplicar_migraciones
 
+# Crea las tablas que falten al arrancar.
 if AUTO_CREATE_TABLES:
     aplicar_migraciones()
 
 app = FastAPI(
     title="API Reclutamiento y Selección",
     version="1.0.0",
-    max_body_size=MAX_BODY_MB * 1024 * 1024,  # los documentos llegan en base64 dentro del JSON
+    max_body_size=MAX_BODY_MB * 1024 * 1024,  # los archivos vienen dentro del JSON
 )
 
-# El frontend envía la cookie de sesión (credentials: 'include'), por eso los orígenes deben ser exactos, no "*".
+# Páginas que pueden consumir la API.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -31,7 +33,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# El frontend lee los errores como {"error": "..."}; FastAPI por defecto usa {"detail": ...}.
+# Todos los errores salen como {"error": "..."}.
 @app.exception_handler(StarletteHTTPException)
 def error_http(_: Request, exc: StarletteHTTPException):
     return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
@@ -53,6 +55,7 @@ def inicio():
     return {"mensaje": "API de reclutamiento funcionando correctamente", "version": "1.0.0"}
 
 
+# Rutas
 app.include_router(autenticacion_router)
 app.include_router(vacantes_router)
 app.include_router(plantillas_router)

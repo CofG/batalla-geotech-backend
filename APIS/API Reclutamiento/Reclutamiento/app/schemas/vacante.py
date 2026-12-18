@@ -1,12 +1,8 @@
-﻿"""Convocatorias, exámenes y plantillas. Campos en camelCase: es el formato del frontend.
-
-En las entradas todo es opcional: en un PUT, lo que no se envía se conserva
-(model_fields_set dice qué campos llegaron realmente).
-"""
+# Datos de vacantes, exámenes y plantillas.
 from pydantic import BaseModel
 
 
-# ---------- Piezas compartidas ----------
+# ---------- Comunes ----------
 class DocumentoRequerido(BaseModel):
     id: str | None = None
     name: str = ""
@@ -28,8 +24,11 @@ class PreguntaEsquema(BaseModel):
     text: str = ""
     type: str = "open_text"
     options: list[str] | None = None
-    correctOptionIndexes: list[int] | None = None  # solo el staff las ve
+    correctOptionIndexes: list[int] | None = None  # solo admin
     points: int = 10
+    trait: str | None = None  # Mini-IPIP
+    bestPoints: dict[int, int] | None = None  # Juicio Situacional, solo admin
+    worstPoints: dict[int, int] | None = None
 
 
 class ExamenEsquema(BaseModel):
@@ -38,9 +37,10 @@ class ExamenEsquema(BaseModel):
     description: str | None = None
     questions: list[PreguntaEsquema] = []
     isEnabled: bool | None = None
+    examCategory: str | None = None  # standard | mini_ipip | situational_judgment
 
 
-# ---------- Convocatorias ----------
+# ---------- Vacantes ----------
 class VacanteEntrada(BaseModel):
     id: str | None = None
     title: str | None = None

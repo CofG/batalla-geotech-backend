@@ -1,11 +1,13 @@
+# Consultas de postulaciones.
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from Reclutamiento.app.models.postulacion import (
-    DocumentoPostulacion, EnvioExamen, OpcionSeleccionada, Postulacion, RespuestaExamen, RespuestaMedicion,
+    DocumentoPostulacion, EnvioExamen, OpcionSeleccionada, Postulacion, RasgoEnvio, RespuestaExamen, RespuestaMedicion,
 )
+from Reclutamiento.app.models.examen import Pregunta
 from Reclutamiento.app.models.usuario import PerfilCandidato
 from Reclutamiento.app.models.vacante import RequisitoMedicion, VacanteDocumento, VacanteEtapa
 from Reclutamiento.app.repositories.vacante_repository import agrupar
@@ -14,7 +16,7 @@ from Reclutamiento.app.repositories.vacante_repository import agrupar
 class PostulacionRepository:
     @staticmethod
     def get_all(db: Session, candidato_id: str | None, vacancy_id: str | None) -> list[Postulacion]:
-        """candidato_id=None → todas (staff); si no, solo las de ese candidato."""
+        """Sin candidato_id trae todas."""
         consulta = db.query(Postulacion)
         if candidato_id:
             consulta = consulta.filter(Postulacion.candidate_id == candidato_id)
@@ -46,15 +48,16 @@ class PostulacionRepository:
 
     @staticmethod
     def get_hijos(db: Session, ids: list[str]) -> dict:
-        """Respuestas, documentos y exámenes rendidos de varias postulaciones, agrupados."""
+        """Respuestas, documentos y exámenes de varias postulaciones."""
         envios = db.query(EnvioExamen).filter(EnvioExamen.application_id.in_(ids)).order_by(EnvioExamen.submitted_at).all()
-        respuestas = db.query(RespuestaExamen).filter(RespuestaExamen.submission_id.in_([e.id for e in envios] or [""])).all()
+        respuestas = (db.query(RespuestaExamen).join(Pregunta, Pregunta.id == RespuestaExamen.question_id)
+                      .filter(RespuestaExamen.submission_id.in_([e.id for e in envios] or [""]))
+                      .order_by(Pregunta.sort_order).all())
         seleccionadas = db.query(OpcionSeleccionada).filter(
             OpcionSeleccionada.submission_answer_id.in_([r.id for r in respuestas] or [""])
         ).all()
         return {
             "mediciones": agrupar(db.query(RespuestaMedicion).filter(RespuestaMedicion.application_id.in_(ids)).all(), "application_id"),
-            # En el mismo orden que los documentos requeridos de la convocatoria
             "documentos": agrupar(db.query(DocumentoPostulacion)
                                   .outerjoin(VacanteDocumento, VacanteDocumento.id == DocumentoPostulacion.document_id)
                                   .filter(DocumentoPostulacion.application_id.in_(ids))
@@ -62,6 +65,8 @@ class PostulacionRepository:
             "envios": agrupar(envios, "application_id"),
             "respuestas": agrupar(respuestas, "submission_id"),
             "seleccionadas": agrupar(seleccionadas, "submission_answer_id"),
+            "rasgos": agrupar(db.query(RasgoEnvio).filter(RasgoEnvio.submission_id.in_([e.id for e in envios] or [""]))
+                              .order_by(RasgoEnvio.sort_order).all(), "submission_id"),
         }
 
     @staticmethod
@@ -69,11 +74,11 @@ class PostulacionRepository:
         try:
             db.add(perfil)
             db.add(postulacion)
-            db.flush()  # la postulación debe existir antes que sus respuestas y documentos
+            db.flush()
             db.add_all(hijos)
             db.commit()
         except IntegrityError:
-            # Dos envíos casi simultáneos: la BD solo permite una postulación por vacante y candidato.
+            # Una sola postulación por vacante
             db.rollback()
             raise HTTPException(409, "Ya enviaste una postulación para esta convocatoria.")
         db.refresh(postulacion)
@@ -85,7 +90,7 @@ class PostulacionRepository:
             DocumentoPostulacion.application_id == postulacion_id, DocumentoPostulacion.document_id == documento_id
         ).first()
 
-    # ---------- Exámenes rendidos ----------
+    # ---------- Exámenes ----------
     @staticmethod
     def get_envio(db: Session, envio_id: str) -> EnvioExamen | None:
         return db.get(EnvioExamen, envio_id)
@@ -101,7 +106,8 @@ class PostulacionRepository:
         return db.query(RespuestaExamen).filter(RespuestaExamen.submission_id == envio_id).all()
 
     @staticmethod
-    def crear_envio(db: Session, envio: EnvioExamen, respuestas: list[tuple[RespuestaExamen, list[OpcionSeleccionada]]]) -> None:
+    def crear_envio(db: Session, envio: EnvioExamen, respuestas: list[tuple[RespuestaExamen, list[OpcionSeleccionada]]],
+                    rasgos: list[RasgoEnvio] = ()) -> None:
         try:
             db.add(envio)
             db.flush()
@@ -109,6 +115,7 @@ class PostulacionRepository:
                 db.add(respuesta)
                 db.flush()
                 db.add_all(seleccionadas)
+            db.add_all(rasgos)
             db.commit()
         except IntegrityError:
             db.rollback()
@@ -123,7 +130,7 @@ class PostulacionRepository:
 
     @staticmethod
     def delete(db: Session, postulacion: Postulacion) -> None:
-        db.delete(postulacion)  # la BD borra en cascada respuestas, documentos y exámenes rendidos
+        db.delete(postulacion)  # borra en cascada
         db.commit()
 
 

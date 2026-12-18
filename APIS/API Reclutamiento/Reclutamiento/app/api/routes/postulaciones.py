@@ -1,4 +1,4 @@
-"""Rutas /api/applications (postulaciones y sus documentos). Mismas URLs y respuestas que espera el frontend."""
+# Rutas de postulaciones y sus documentos.
 import re
 import unicodedata
 from urllib.parse import quote
@@ -21,7 +21,7 @@ OPCIONES = {"response_model_exclude_none": True}
 
 @router.get("", response_model=PostulacionesEnvoltura, **OPCIONES)
 def listar(vacancyId: str | None = None, db: Session = Depends(get_db), usuario: UsuarioSesion = Depends(usuario_actual)):
-    """Staff: todas (o las de una vacante). Postulante: solo las suyas."""
+    """El admin ve todas; el candidato solo las suyas."""
     return {"applications": PostulacionService.listar(db, usuario, vacancyId)}
 
 
@@ -37,28 +37,28 @@ def cambiar_etapa(postulacion_id: str, datos: EtapaEntrada, db: Session = Depend
 
 @router.delete("/{postulacion_id}", response_model=OkRespuesta)
 def eliminar(postulacion_id: str, db: Session = Depends(get_db), usuario: UsuarioSesion = Depends(usuario_actual)):
-    """El postulante puede retirarse solo mientras esté en 'Postulado'. El staff, siempre."""
+    """El candidato solo puede retirarse en 'Postulado'."""
     PostulacionService.eliminar(db, postulacion_id, usuario)
     return {"ok": True}
 
 
-# ---------- Documentos del expediente ----------
+# ---------- Documentos ----------
 @router.patch("/{postulacion_id}/documents/{documento_id}/review", response_model=PostulacionEnvoltura, **OPCIONES)
 def revisar_documento(postulacion_id: str, documento_id: str, datos: RevisionEntrada,
                       db: Session = Depends(get_db), revisor: UsuarioSesion = Depends(requiere_staff)):
-    """RR. HH. aprueba o rechaza (con comentario obligatorio) un documento."""
+    """Aprobar o rechazar un documento."""
     return {"application": PostulacionService.revisar_documento(db, postulacion_id, documento_id, revisor, datos)}
 
 
 @router.post("/{postulacion_id}/documents/{documento_id}/resubmit", response_model=PostulacionEnvoltura, **OPCIONES)
 def subsanar_documento(postulacion_id: str, documento_id: str, datos: SubsanarEntrada,
                        db: Session = Depends(get_db), usuario: UsuarioSesion = Depends(usuario_actual)):
-    """El postulante reemplaza un documento; vuelve a quedar 'Pendiente de revisión'."""
+    """El candidato vuelve a subir un documento."""
     return {"application": PostulacionService.subsanar_documento(db, postulacion_id, documento_id, usuario, datos)}
 
 
 def content_disposition(nombre: str, inline: bool) -> str:
-    """Nombre seguro para la cabecera (RFC 5987), igual que el backend Node."""
+    """Nombre del archivo para la descarga."""
     crudo = re.sub(r"[\r\n]", "", nombre or "documento")[:180]
     sin_tildes = "".join(c for c in unicodedata.normalize("NFD", crudo) if not unicodedata.combining(c))
     ascii_ = re.sub(r'[^\x20-\x7E]|["\\;]', "_", sin_tildes).strip() or "documento"
@@ -69,7 +69,7 @@ def content_disposition(nombre: str, inline: bool) -> str:
             responses={200: {"content": {"application/pdf": {}, "image/*": {}}}})
 def ver_archivo(postulacion_id: str, documento_id: str, download: str | None = None,
                 db: Session = Depends(get_db), usuario: UsuarioSesion = Depends(usuario_actual)):
-    """PDF e imágenes se muestran en el navegador; con ?download=1 (o Word) se descargan."""
+    """Ver o descargar el archivo."""
     contenido, mime, nombre = PostulacionService.obtener_archivo(db, postulacion_id, documento_id, usuario)
     inline = download != "1" and (mime == "application/pdf" or mime.startswith("image/"))
     return Response(contenido, media_type=mime, headers={

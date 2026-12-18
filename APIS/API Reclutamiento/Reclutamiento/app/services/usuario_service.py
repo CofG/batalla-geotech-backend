@@ -1,12 +1,4 @@
-"""Panel de usuarios del administrador (/api/users).
-
-Muestra los usuarios que tienen rol en el sistema RECLUTAMIENTO de Gestión de Usuarios.
-Todos los cambios se hacen a través de esa API (con la cuenta de servicio):
-- Estado: activa/desactiva la cuenta de un Candidato. Las cuentas de Administrador no se
-  desactivan desde aquí, porque desactivarlas en Gestión de Usuarios les quitaría el acceso
-  a todos los sistemas de la empresa.
-- Rol: cambia entre Candidato y Administrador dentro de RECLUTAMIENTO.
-"""
+# Panel de usuarios: lista, activa/desactiva candidatos y cambia roles.
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -14,10 +6,11 @@ from Reclutamiento.app.core.sesion import UsuarioSesion
 from Reclutamiento.app.repositories.usuario_repository import UsuarioRepository
 from Reclutamiento.app.services import gestion_usuarios_client as gu
 
-ROLES = ("candidate", "company", "admin")  # el frontend aún envía "company"; aquí equivale a "admin"
+ROLES = ("candidate", "company", "admin")  # company = admin
 ESTADOS = ("active", "inactive")
 
 
+# Usuarios con rol en RECLUTAMIENTO
 def _usuarios_reclutamiento(db: Session) -> list[dict]:
     ids = gu.ids_reclutamiento()
     roles = {ids.rol_administrador: "admin", ids.rol_candidato: "candidate"}

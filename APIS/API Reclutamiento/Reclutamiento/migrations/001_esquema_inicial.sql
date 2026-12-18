@@ -1,23 +1,11 @@
--- 001: Esquema inicial del sistema de reclutamiento (SQL Server / Azure SQL).
--- Idempotente: se puede ejecutar varias veces sin error ni pérdida de datos.
--- La API lo ejecuta sola al iniciar si AUTO_CREATE_TABLES=true (app/core/migraciones.py).
---
--- Todas las tablas van en el esquema "reclutamiento", separadas de las tablas que ya
--- existen en la base (dbo.usuarios, dbo.roles... de Gestión de Usuarios), que no se tocan.
---
--- Aquí NO hay tabla de usuarios: los usuarios, contraseñas y roles viven solo en Gestión de
--- Usuarios (dbo.usuarios / dbo.usuario_roles_sistema, sistema RECLUTAMIENTO). Las columnas
--- usuario_id, candidato_id, creado_por_usuario_id... guardan el dbo.usuarios.usuario_id (INT).
--- No llevan FOREIGN KEY hacia dbo: esas tablas se administran solo a través de su API.
---
--- Nota sobre borrados en cascada: SQL Server no permite dos caminos de cascada hacia
--- la misma tabla. Las relaciones marcadas "NO ACTION" se limpian desde el código
--- (repositories) antes de borrar.
+-- Tablas de Reclutamiento en el esquema "reclutamiento".
+-- La API lo ejecuta sola al arrancar. Se puede volver a ejecutar sin problema.
+-- Las tablas de Gestión de Usuarios (dbo) no se tocan.
 
 IF SCHEMA_ID(N'reclutamiento') IS NULL EXEC (N'CREATE SCHEMA reclutamiento');
 GO
 
--- ==================== Auditoría y cuentas ====================
+-- ==================== Auditoría y perfiles ====================
 
 IF OBJECT_ID(N'reclutamiento.auditoria', N'U') IS NULL
 BEGIN
@@ -38,7 +26,7 @@ BEGIN
 END;
 GO
 
--- Códigos para restablecer la contraseña de un candidato (solo se guarda el hash).
+-- Códigos para recuperar contraseña
 IF OBJECT_ID(N'reclutamiento.tokens_recuperacion', N'U') IS NULL
 BEGIN
     CREATE TABLE reclutamiento.tokens_recuperacion (
@@ -53,7 +41,7 @@ BEGIN
 END;
 GO
 
--- Datos del postulante que no existen en Gestión de Usuarios.
+-- Perfil del candidato
 IF OBJECT_ID(N'reclutamiento.perfiles_candidato', N'U') IS NULL
 BEGIN
     CREATE TABLE reclutamiento.perfiles_candidato (
@@ -77,7 +65,7 @@ GO
 
 -- ==================== Vacantes ====================
 
--- Plantillas para crear vacantes rápido. Las listas se guardan como JSON.
+-- Plantillas de vacante
 IF OBJECT_ID(N'reclutamiento.plantillas_vacante', N'U') IS NULL
 BEGIN
     CREATE TABLE reclutamiento.plantillas_vacante (
@@ -182,7 +170,7 @@ BEGIN
 END;
 GO
 
--- Habilidades que el candidato autoevalúa al postular (puntaje de 0 a 5).
+-- Habilidades que el candidato se autoevalúa
 IF OBJECT_ID(N'reclutamiento.requisitos_medicion', N'U') IS NULL
 BEGIN
     CREATE TABLE reclutamiento.requisitos_medicion (
@@ -284,7 +272,7 @@ BEGIN
 END;
 GO
 
--- Documentos subidos por el candidato. El archivo va en disco (ARCHIVOS_DIR); aquí solo su referencia.
+-- Documentos subidos (el archivo va en disco)
 IF OBJECT_ID(N'reclutamiento.postulacion_documentos', N'U') IS NULL
 BEGIN
     CREATE TABLE reclutamiento.postulacion_documentos (
@@ -314,7 +302,7 @@ BEGIN
         id                             NVARCHAR(128) NOT NULL CONSTRAINT PK_examen_envios PRIMARY KEY,
         postulacion_id                 NVARCHAR(128) NOT NULL
             CONSTRAINT FK_examen_envios_postulaciones REFERENCES reclutamiento.postulaciones (id) ON DELETE CASCADE,
-        -- NO ACTION: los envíos de un examen eliminado se borran desde el código.
+        -- se borra desde el código
         examen_id                      NVARCHAR(128) NOT NULL
             CONSTRAINT FK_examen_envios_examenes REFERENCES reclutamiento.examenes_vacante (id),
         titulo_examen                  NVARCHAR(300) NOT NULL,
@@ -338,7 +326,7 @@ BEGIN
         id                NVARCHAR(128) NOT NULL CONSTRAINT PK_examen_envio_respuestas PRIMARY KEY,
         envio_id          NVARCHAR(128) NOT NULL
             CONSTRAINT FK_examen_envio_respuestas_envios REFERENCES reclutamiento.examen_envios (id) ON DELETE CASCADE,
-        -- NO ACTION: las respuestas de una pregunta eliminada se borran desde el código.
+        -- se borra desde el código
         pregunta_id       NVARCHAR(128) NOT NULL
             CONSTRAINT FK_examen_envio_respuestas_preguntas REFERENCES reclutamiento.preguntas_examen (id),
         respuesta_texto   NVARCHAR(MAX) NULL,
@@ -355,7 +343,7 @@ BEGIN
         id                   NVARCHAR(128) NOT NULL CONSTRAINT PK_examen_envio_opciones PRIMARY KEY,
         respuesta_envio_id   NVARCHAR(128) NOT NULL
             CONSTRAINT FK_examen_envio_opciones_respuestas REFERENCES reclutamiento.examen_envio_respuestas (id) ON DELETE CASCADE,
-        -- NO ACTION: se pone en NULL desde el código cuando se recrean las opciones.
+        -- se limpia desde el código
         opcion_id            NVARCHAR(128) NULL
             CONSTRAINT FK_examen_envio_opciones_opciones REFERENCES reclutamiento.opciones_pregunta (id),
         indice_opcion        INT NOT NULL

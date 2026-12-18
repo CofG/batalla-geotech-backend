@@ -6,7 +6,6 @@ Todos los comandos se ejecutan en PowerShell, partiendo de la carpeta `backend`.
 
 ## Requisitos
 - Python 3.12 o superior
-- ODBC Driver 18 for SQL Server
 - SQL Server con la base de datos ya creada
 - API de Gestión de Usuarios funcionando (puerto 8003)
 
@@ -19,7 +18,7 @@ python -m venv .venv
 ```
 
 ## 2. Crear el archivo `.env` (una vez)
-Crea `APIS\API Reclutamiento\Reclutamiento\.env` con este contenido y reemplaza los valores en MAYÚSCULAS:
+Copia `APIS\API Reclutamiento\Reclutamiento\.env.example` como `.env` (mismo lugar) y reemplaza los valores en MAYÚSCULAS:
 ```
 RECLUTAMIENTO_DATABASE_URL=mssql+pyodbc://@SERVIDOR/BASE_DE_DATOS?driver=ODBC+Driver+18+for+SQL+Server&trusted_connection=yes&TrustServerCertificate=yes
 USUARIOS_API_URL=http://127.0.0.1:8003
@@ -42,7 +41,7 @@ a) Genera el hash de la contraseña que pusiste en `USUARIOS_API_SERVICIO_PASSWO
 ```
 b) Ejecuta el script con ese hash y el correo del administrador (debe existir en Gestión de Usuarios):
 ```powershell
-sqlcmd -S "SERVIDOR" -E -C -d BASE_DE_DATOS -f 65001 -i "Reclutamiento\scripts_gestion_usuarios\001_registrar_sistema_reclutamiento.sql" -v ADMIN_EMAIL="CORREO_ADMIN" SVC_PASSWORD_HASH="HASH_GENERADO"
+sqlcmd -S "SERVIDOR" -E -C -d BASE_DE_DATOS -f 65001 -i "Reclutamiento\scripts_gestion_usuarios\001_registrar_sistema_reclutamiento.sql" -v ADMIN_EMAIL='CORREO_ADMIN' SVC_PASSWORD_HASH='HASH_GENERADO'
 ```
 
 ## 4. Ejecutar

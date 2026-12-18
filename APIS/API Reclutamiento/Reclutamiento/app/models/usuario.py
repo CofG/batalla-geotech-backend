@@ -1,9 +1,4 @@
-"""Perfil del postulante (tabla reclutamiento.perfiles_candidato).
-
-Aquí no hay tabla de usuarios: la cuenta (usuario, contraseña, rol) vive en Gestión de
-Usuarios (dbo.usuarios). Este perfil guarda solo los datos propios del reclutamiento y se
-enlaza por user_id = dbo.usuarios.usuario_id.
-"""
+# Perfil del candidato. La cuenta está en Gestión de Usuarios.
 from datetime import datetime
 
 from sqlalchemy import Boolean, Integer, Unicode, UnicodeText, func
@@ -16,7 +11,7 @@ from Reclutamiento.app.core.database import Base
 class PerfilCandidato(Base):
     __tablename__ = "perfiles_candidato"
     id: Mapped[str] = mapped_column(Unicode(128), primary_key=True)
-    user_id: Mapped[int] = mapped_column("usuario_id", Integer, unique=True, nullable=False)  # dbo.usuarios.usuario_id
+    user_id: Mapped[int] = mapped_column("usuario_id", Integer, unique=True, nullable=False)  # id de Gestión de Usuarios
     first_name: Mapped[str] = mapped_column("nombres", Unicode(200), nullable=False, default="")
     last_name: Mapped[str] = mapped_column("apellidos", Unicode(200), nullable=False, default="")
     email: Mapped[str] = mapped_column("correo", Unicode(320), nullable=False)

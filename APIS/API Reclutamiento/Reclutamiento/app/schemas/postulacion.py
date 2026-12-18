@@ -1,4 +1,4 @@
-"""Postulaciones. Campos en camelCase (formato del frontend)."""
+# Datos de entrada y salida de postulaciones y exámenes.
 from pydantic import BaseModel, ConfigDict
 
 
@@ -14,7 +14,7 @@ class DocumentoSubido(BaseModel):
     documentName: str = ""
     fileName: str = ""
     fileSize: str = ""
-    fileUrl: str = ""  # en la entrada: data URL (base64) | en la salida: ruta /api/.../file
+    fileUrl: str = ""
     storageProvider: str | None = None
     status: str | None = None
     comentarioRechazo: str | None = None
@@ -22,8 +22,6 @@ class DocumentoSubido(BaseModel):
 
 
 class PerfilParcial(BaseModel):
-    """Datos del perfil que el asistente de postulación puede corregir al enviar."""
-
     model_config = ConfigDict(extra="ignore")
     firstName: str | None = None
     lastName: str | None = None
@@ -63,7 +61,7 @@ class RevisionEntrada(BaseModel):
 class SubsanarEntrada(BaseModel):
     fileName: str = ""
     fileSize: str = ""
-    fileUrl: str = ""  # data URL (base64)
+    fileUrl: str = ""
     storageProvider: str | None = None
 
 
@@ -71,6 +69,9 @@ class EnvioRespuestaEntrada(BaseModel):
     questionId: str = ""
     selectedOptionIndexes: list[int] | None = None
     textAnswer: str | None = None
+    likertValue: int | None = None  # Mini-IPIP
+    bestOptionIndex: int | None = None  # Juicio Situacional
+    worstOptionIndex: int | None = None
 
 
 class EnvioExamenEntrada(BaseModel):
@@ -80,7 +81,7 @@ class EnvioExamenEntrada(BaseModel):
 
 
 class CalificacionEntrada(BaseModel):
-    scores: dict = {}  # questionId → puntos asignados a mano (lo que no sea número se ignora)
+    scores: dict = {}  # pregunta -> puntos
 
 
 class EnvioEnvoltura(BaseModel):
@@ -91,7 +92,7 @@ class PostulacionRespuesta(BaseModel):
     id: str
     vacancyId: str
     candidateId: str
-    candidateProfile: dict  # copia del perfil + uploadedDocuments
+    candidateProfile: dict
     submittedAt: str
     currentStageIndex: int
     answers: list[dict]

@@ -1,4 +1,4 @@
-"""Reglas de postulaciones. Mismos mensajes y comportamiento que el backend Node anterior."""
+# Postulaciones: crear, revisar, cambiar etapa y documentos.
 import math
 import uuid
 from datetime import datetime, timezone
@@ -22,7 +22,7 @@ from Reclutamiento.app.services.vacante_service import es_staff
 
 ESTADOS = ("Postulado", "En Revisión", "Preseleccionado", "Entrevistado", "Contratado", "Descartado")
 ESTADOS_DOCUMENTO = ("Pendiente de revisión", "Aprobado", "Rechazado")
-# Campo del frontend → columna de candidate_profiles
+# Campos del perfil que se pueden actualizar al postular
 COLUMNAS_PERFIL = {
     "firstName": "first_name", "lastName": "last_name", "phone": "phone", "gender": "gender",
     "birthDate": "birth_date", "cityResidence": "city_residence",
@@ -30,11 +30,11 @@ COLUMNAS_PERFIL = {
 }
 
 
-# ---------- Reglas de etapas (iguales a recruitmentRules.ts) ----------
+# ---------- Etapas ----------
 def etapa_para_estado(estado: str, total: int, actual: int) -> int:
     maximo = max(0, total - 1)
     return {"Postulado": 0, "En Revisión": min(1, maximo), "Preseleccionado": min(2, maximo),
-            "Entrevistado": min(3, maximo), "Contratado": maximo}.get(estado, actual)  # Descartado: se queda donde está
+            "Entrevistado": min(3, maximo), "Contratado": maximo}.get(estado, actual)
 
 
 def estado_para_etapa(indice: int, total: int) -> str:
@@ -46,7 +46,7 @@ def estado_para_etapa(indice: int, total: int) -> str:
 
 
 def calcular_match(requisitos, respuestas) -> int:
-    """% de coincidencia: cada habilidad pesa 2 si es obligatoria, 1 si no."""
+    """% de coincidencia con la vacante."""
     if not requisitos:
         return 100
     puntajes = {r.requirementId: r.score for r in respuestas}
@@ -61,7 +61,6 @@ def calcular_match(requisitos, respuestas) -> int:
 
 
 def redondear(valor: float) -> int:
-    """Redondeo como Math.round de JavaScript (round() de Python lleva 66.5 a 66)."""
     return int(math.floor(valor + 0.5))
 
 
@@ -72,16 +71,14 @@ def perfil_completo(p: dict) -> bool:
     return p["disabilityDeclaration"] != "Con discapacidad declarada" or bool((p.get("disabilityDetails") or "").strip())
 
 
-# ---------- Conversión al formato JobApplication del frontend ----------
+# ---------- Formato de respuesta ----------
 def url_documento(d: DocumentoPostulacion) -> str:
-    """Nunca se expone dónde está guardado el archivo: se sirve por una ruta protegida."""
     if almacenamiento.es_archivo_guardado(d.file_url):
         return f"/api/applications/{quote(d.application_id, safe='')}/documents/{quote(d.document_id, safe='')}/file"
     return d.file_url
 
 
 def envio_a_dict(e, h: dict) -> dict:
-    """Examen rendido en formato ExamSubmission. h = hijos cargados con PostulacionRepository.get_hijos."""
     respuestas = []
     for r in h["respuestas"].get(e.id, []):
         d = {"questionId": r.question_id, "pointsAwarded": r.points_awarded}
@@ -90,10 +87,22 @@ def envio_a_dict(e, h: dict) -> dict:
             d["selectedOptionIndexes"] = indices
         if r.text_answer is not None:
             d["textAnswer"] = r.text_answer
+        # Mini-IPIP y Juicio Situacional
+        if r.likert_value is not None:
+            d["likertValue"] = r.likert_value
+        if r.best_option_index is not None and r.worst_option_index is not None:
+            d["bestOptionIndex"], d["worstOptionIndex"] = r.best_option_index, r.worst_option_index
         respuestas.append(d)
-    return {"id": e.id, "examId": e.exam_id, "examTitle": e.exam_title, "answers": respuestas,
-            "totalScore": e.total_score, "maxScore": e.max_score, "needsManualReview": e.needs_manual_review,
-            "warningsCount": e.warnings_count, "autoSubmittedByWarnings": e.auto_submitted_by_warnings}
+    resultado = {"id": e.id, "examId": e.exam_id, "examTitle": e.exam_title, "answers": respuestas,
+                 "totalScore": e.total_score, "maxScore": e.max_score, "needsManualReview": e.needs_manual_review,
+                 "warningsCount": e.warnings_count, "autoSubmittedByWarnings": e.auto_submitted_by_warnings}
+    rasgos = h.get("rasgos", {}).get(e.id, [])
+    if rasgos:
+        resultado["traitScores"] = [{"trait": r.trait, "label": r.label, "score": r.score, "maxScore": r.max_score,
+                                     "band": r.band, "interpretation": r.interpretation} for r in rasgos]
+    if e.profile_label:
+        resultado["profileLabel"] = e.profile_label
+    return resultado
 
 
 def armar_postulaciones(db: Session, filas: list[Postulacion]) -> list[dict]:
@@ -127,7 +136,6 @@ def armar_postulaciones(db: Session, filas: list[Postulacion]) -> list[dict]:
 class PostulacionService:
     @staticmethod
     def listar(db: Session, usuario: UsuarioSesion, vacancy_id: str | None) -> list[dict]:
-        # El staff ve todas; el postulante solo las suyas.
         candidato = None if es_staff(usuario) else usuario.id
         return armar_postulaciones(db, PostulacionRepository.get_all(db, candidato, vacancy_id))
 
@@ -148,7 +156,7 @@ class PostulacionService:
         if not base or not perfil_completo(base):
             raise HTTPException(400, "Debes completar tu perfil de postulante antes de enviar una postulación.")
 
-        # El asistente puede corregir datos del perfil al postular: se combinan con lo guardado.
+        # Combina el perfil guardado con lo enviado
         cambios = datos.candidateProfile or PerfilParcial()
         combinado = dict(base)
         for campo in ("firstName", "lastName", "phone", "birthDate", "cityResidence"):
@@ -172,7 +180,7 @@ class PostulacionService:
                  "academicRecordSize": cambios.academicRecordSize, "academicRecordUrl": sin_data_url(cambios.academicRecordUrl)}
         copia = {k: v for k, v in copia.items() if v is not None}
 
-        # Archivos a disco primero; si algo falla después, se borran.
+        # Guarda archivos; si algo falla se borran
         try:
             hijos = [RespuestaMedicion(id=str(uuid.uuid4()), application_id=postulacion_id, requirement_id=r.requirementId,
                                        skill_name=r.skillName, score=int(max(0, min(5, r.score))))
@@ -186,7 +194,6 @@ class PostulacionService:
                     storage_provider="local", status="Pendiente de revisión",
                 ))
 
-            # El perfil guardado también se actualiza con lo corregido en el asistente.
             for campo, columna in COLUMNAS_PERFIL.items():
                 setattr(perfil, columna, combinado.get(campo))
             perfil.is_complete, perfil.updated_at = True, datetime.now(timezone.utc)
@@ -265,7 +272,6 @@ class PostulacionService:
 
     @staticmethod
     def subsanar_documento(db: Session, postulacion_id: str, documento_id: str, usuario: UsuarioSesion, datos: SubsanarEntrada) -> dict:
-        """El postulante vuelve a subir un documento (normalmente uno rechazado)."""
         if not datos.fileName.strip() or not datos.fileUrl.strip():
             raise HTTPException(400, "Debes adjuntar el nuevo archivo para subsanar el documento.")
         postulacion = PostulacionRepository.get_by_id(db, postulacion_id)
@@ -296,12 +302,12 @@ class PostulacionService:
         except Exception:
             almacenamiento.borrar(nueva_ruta)
             raise
-        almacenamiento.borrar(anterior)  # el archivo reemplazado ya no se necesita
+        almacenamiento.borrar(anterior)
         return armar_postulaciones(db, [postulacion])[0]
 
     @staticmethod
     def obtener_archivo(db: Session, postulacion_id: str, documento_id: str, usuario: UsuarioSesion) -> tuple[bytes, str, str]:
-        """Devuelve (contenido, tipo MIME, nombre). Solo el dueño de la postulación o el staff."""
+        """Solo el dueño o el admin."""
         postulacion = PostulacionRepository.get_by_id(db, postulacion_id)
         if not postulacion:
             raise HTTPException(404, "La postulación no existe.")

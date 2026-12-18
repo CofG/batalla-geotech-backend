@@ -1,4 +1,4 @@
-"""Rutas /api/users: panel de usuarios del administrador. Solo staff."""
+# Rutas del panel de usuarios. Solo admin.
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
